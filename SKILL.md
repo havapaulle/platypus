@@ -29,7 +29,7 @@ CLI 不自动读取 `.env`. 只有显式传入 `--env <文件>` 才读取该文�
 - `exa`: 通用主力，技术文档、报错排错、论文与长尾检索首选；默认 `type=auto` + Markdown `highlights`，支持发布日期与单域筛选，不支持语言筛选。
 - `keenable`: 通用主力，标准原文、精确数字与可引用上下文强；默认 `mode=pro`，支持域名包含/排除与双边日期筛选。
 - `perplexity`: 通用主力，中英文政策、新闻与权威核验强；默认 `search_type=web`，支持日期、域名与语言/国家筛选。
-- `epochal`: 第一梯队主力，一手权威来源、中文政策与双边日期/7 类垂直筛选表现突出；默认 `include_text=false` 输出 Markdown 摘录。额度与超额计费规则未知，请关注控制台用量。
+- `epochal`: 第一梯队主力，一手权威来源、中文政策与双边日期/7 类垂直筛选表现突出；默认 `include_text=false`（不抓取全文，仅返回摘录）。额度与超额计费规则未知，请关注控制台用量。
 - `parallel`: 主力级渠道，中英文质量均处第一梯队；默认锁定 `fast` 档控费，原生仅支持发布日期下界（上界由本地筛选）。绑卡账户超额按量扣费，请注意用量控制。
 
 **兜底与降级档（默认优先级权重 1）**
@@ -118,3 +118,5 @@ AI 仅支持 `PLATYPUS_AI_FORMAT=openai`. `PLATYPUS_AI_STREAMBLE` 保留这一�
 ### 维护与发布
 
 当需要新增渠道、深度debug时，可参考 `references/install.md`.  正常工作时无需读取。
+
+架构设计与决策金标准见 [detail.md](detail.md)，历史任务书归档见 [tasks/README.md](tasks/README.md)。
