@@ -44,6 +44,11 @@
 - [ ] 日期区间简写 `--between` 要不要加
 - [ ] 优先级权重 2/1 是概率权重还是严格分档（见上）
 
+## GitHub 备份
+- 私有仓库 https://github.com/havapaulle/platypus（2026-12-25 建），脱敏同步目录 `~/workspace/platypus-github/`（代码 + docs/ 报告与 TODO，排除 .env/node_modules，推送前用 .env 真实值扫一遍）
+- 推送：`GIT_SSH_COMMAND="ssh -i /home/hatch/.ssh/id_ed25519 -o IdentitiesOnly=yes" git push`（remote 走 ssh.github.com:443；注意 ssh 默认 HOME 是 /root，必须显式 -i）
+- 代码/文档/进度有更新及时同步推送，防沙箱回收
+
 ## 依据报告（platypus-analysis/）
 - report-agy-quality.md — TinyFish/BrightData/LangSearch/Parallel 质量
 - report-astra-feasibility.md — 上四家可行性
