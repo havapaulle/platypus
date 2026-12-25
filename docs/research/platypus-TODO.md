@@ -37,7 +37,8 @@
 - [ ] **You.com**：质量有条件接入——全场最快（0.7–0.8s）、日期覆盖最高（85%）、新闻强、长摘录；权威度第二梯队，定位高速/新闻/日期区间兜底（替代 tavily 位置），排第一档之后；接入须 POST+highlights、中文显式传 ZH-HANS；赠金额度有时效，先显式单渠道
 - [ ] Linkup / Firecrawl：质量不达标，不接入（linkup 被 SEO 农场污染、中文极差；firecrawl 慢、召回残缺、日期 0%）
 - [ ] TinyFish / LangSearch / Bright Data：质量不达标，不接入（key 已存 .env 备用）
-- [ ] **Valyu / Epochal**：key 已存 .env（2026-12-25），等 Zen 说派再派 agy 同标准评测（Epochal 在 AA 榜 85 分第二，Valyu 字段全）；是否同时派 OpenHands 查可行性等 Zen 定
+- [ ] **Epochal**：质量第一梯队甚至领跑（AA 85.4 榜首，中文政策 9/10 官网、双边界时间+7 类垂直筛选），决定接入主力档；接入前派 OpenHands 查可行性（额度/超额/字段映射）
+- [ ] Valyu：质量不达标，不接入
 - [ ] jina：beta 关闭中，拿到有效 key 实测后再恢复；ollama：标记未来移除
 
 ## 未决问题（Zen 未拍板）
