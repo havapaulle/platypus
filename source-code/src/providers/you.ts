@@ -1,5 +1,5 @@
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import {
   type AuditTime,
   type Json,
@@ -19,14 +19,12 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'text',
     pattern: /^[A-Za-z]{2}$/u,
     patternHint: '必须为 2 位国家代码',
-    scopes: ['single', 'named'],
     help: '国家/地区代码（如 CN, US）',
   },
   {
     flag: 'language',
     path: ['language'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '语言代码（汉字查询默认 ZH-HANS）',
   },
   {
@@ -34,7 +32,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['safesearch'],
     kind: 'enum',
     choices: ['off', 'moderate', 'strict'],
-    scopes: ['single', 'named'],
     help: '安全搜索过滤',
   },
   {
@@ -42,7 +39,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['extraction', 'extraction_mode'],
     kind: 'enum',
     choices: ['highlights', 'full'],
-    scopes: ['single'],
     help: '片段提取模式',
     defaultHint: 'highlights',
   },
@@ -99,10 +95,10 @@ export const youDescriptor: WebProviderDescriptor<'you', YouExtra, YouParams> = 
       responseKinds: ['results.web'],
       requestId: 'safe',
     },
-    decode(tokens, scope) {
-      return decodeScopedArgs<'you', YouExtra>('you', OPTIONS, PROTECTED_PATHS, tokens, scope);
+    decode(tokens) {
+      return decodeExtensionArgs<'you', YouExtra>('you', OPTIONS, PROTECTED_PATHS, tokens);
     },
-    plan(common, extra, coefficient) {
+    plan(common, extra, coefficient, patch) {
       const hasBothDates = Boolean(common.dates.lower && common.dates.upper);
       const hasAnyDate = Boolean(common.dates.lower || common.dates.upper);
       const localTime = hasAnyDate && !hasBothDates;
@@ -131,7 +127,14 @@ export const youDescriptor: WebProviderDescriptor<'you', YouExtra, YouParams> = 
       else if (common.domains.exclude.length)
         generated.exclude_domains = [...common.domains.exclude];
 
-      const params = mergeProviderParams('you', OPTIONS, defaults, generated, extra) as YouParams;
+      const params = mergeProviderParams(
+        'you',
+        OPTIONS,
+        defaults,
+        generated,
+        extra,
+        patch,
+      ) as YouParams;
       const auditTime: AuditTime = localTime ? 'local' : time;
       return {
         ready: true,

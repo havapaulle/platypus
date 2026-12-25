@@ -1,6 +1,6 @@
 import { shiftDay } from '../search/date.js';
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import {
   type Json,
   type JsonObject,
@@ -23,7 +23,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['search_depth'],
     kind: 'enum',
     choices: ['basic', 'advanced'],
-    scopes: ['single'],
     help: '检索深度（advanced 消耗双倍额度，仅单家可用）',
     defaultHint: 'basic',
   },
@@ -32,7 +31,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['topic'],
     kind: 'enum',
     choices: ['general', 'news', 'finance'],
-    scopes: ['single', 'named'],
     help: '检索主题',
     defaultHint: 'general',
   },
@@ -41,7 +39,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['days'],
     kind: 'int',
     min: 1,
-    scopes: ['single'],
     help: '仅 news 主题有效的最近天数（不能与公共日期混用）',
   },
   {
@@ -49,21 +46,18 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['time_range'],
     kind: 'enum',
     choices: ['day', 'week', 'month', 'year', 'd', 'w', 'm', 'y'],
-    scopes: ['single'],
     help: '相对时间范围（不能与公共日期混用）',
   },
   {
     flag: 'country',
     path: ['country'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '国家/地区优先',
   },
   {
     flag: 'include_raw_content',
     path: ['include_raw_content'],
     kind: 'bool',
-    scopes: ['single'],
     help: '是否返回原始网页内容',
   },
 ];
@@ -126,26 +120,10 @@ export const tavilyDescriptor: WebProviderDescriptor<'tavily', TavilyExtra, Tavi
       responseKinds: ['results'],
       requestId: 'safe',
     },
-    decode(tokens, scope) {
-      const extra = decodeScopedArgs<'tavily', TavilyExtra>(
-        'tavily',
-        OPTIONS,
-        PROTECTED_PATHS,
-        tokens,
-        scope,
-      );
-      if (extra.days !== undefined && extra.topic !== 'news') {
-        throw new PreflightError('--tavily.days 仅在 --tavily.topic news 时有效');
-      }
-      return extra;
+    decode(tokens) {
+      return decodeExtensionArgs<'tavily', TavilyExtra>('tavily', OPTIONS, PROTECTED_PATHS, tokens);
     },
-    plan(common, extra, coefficient) {
-      if (
-        (extra.days !== undefined || extra.time_range !== undefined) &&
-        (common.dates.lower || common.dates.upper)
-      ) {
-        throw new PreflightError('--tavily.days / --tavily.time_range 不能与公共日期参数混用');
-      }
+    plan(common, extra, coefficient, patch) {
       const time: Record<string, string | boolean> = {};
       if (common.dates.lower || common.dates.upper) {
         if (common.dates.lower) {
@@ -195,7 +173,17 @@ export const tavilyDescriptor: WebProviderDescriptor<'tavily', TavilyExtra, Tavi
         defaults,
         generated,
         extra,
+        patch,
       ) as TavilyParams;
+      if (params.days !== undefined && params.topic !== 'news') {
+        throw new PreflightError('--days 仅在 --topic news 时有效');
+      }
+      if (
+        (params.days !== undefined || params.time_range !== undefined) &&
+        (common.dates.lower || common.dates.upper)
+      ) {
+        throw new PreflightError('--days / --time_range 不能与公共日期参数混用');
+      }
       return {
         ready: true,
         plan: {

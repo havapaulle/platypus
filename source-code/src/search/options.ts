@@ -3,36 +3,22 @@ import type { GetConfig } from '../config.js';
 import {
   DEFAULT_RRF_COEFFICIENTS,
   WEB_PROVIDER_IDS,
-  isSpecialProvider,
   isWebProvider,
 } from '../providers/registry.js';
 import { parseDateWindow } from './date.js';
 import { display, matchesDomain, normalizeDomain, parseSitePath } from './filter.js';
+import { COMMON_FLAGS } from './flags.js';
+import { loadPatchFileSync, parsePatchText } from './patch.js';
 import {
   type AIRequestDTO,
   type CliArgument,
   type CommonDTO,
+  type JsonObject,
   PreflightError,
   type SearchRequestDTO,
   type Selection,
   type WebId,
 } from './types.js';
-
-const COMMON_FLAGS = new Set([
-  'provider',
-  'search',
-  'limit',
-  'include_domains',
-  'exclude_domains',
-  'snippet_max_chars',
-  'title_contains',
-  'url_contains',
-  'site_path',
-  'max_per_host',
-  'after',
-  'before',
-  'between',
-]);
 
 function parsePositiveInt(raw: string, flag: string, max = Number.MAX_SAFE_INTEGER): number {
   if (!/^\d+$/u.test(raw)) {
@@ -86,7 +72,6 @@ function parseProviderSelection(raw: string | undefined, config: GetConfig): Sel
   if (trimmed === 'all') {
     return {
       mode: 'fusion',
-      origin: 'all',
       names: [...WEB_PROVIDER_IDS],
       coefficients: parseCoefficients(config),
     };
@@ -102,14 +87,9 @@ function parseProviderSelection(raw: string | undefined, config: GetConfig): Sel
     if (item === 'all') {
       throw new PreflightError('--provider all 不能与其他渠道混用');
     }
-    if (isSpecialProvider(item)) {
-      throw new PreflightError(
-        `${item} 为特殊显式渠道，不进入统一网页搜索；请使用: ${CLI_COMMAND} search ${item} --query <文本>`,
-      );
-    }
     if (!isWebProvider(item)) {
       throw new PreflightError(
-        `--provider 仅支持 all 或以下网页渠道: ${WEB_PROVIDER_IDS.join(', ')}`,
+        `--provider 仅支持 all 或以下网页渠道: ${WEB_PROVIDER_IDS.join(', ')}（zhihu/doubao 已移出主程序，请使用独立工具）`,
       );
     }
     if (seen.has(item)) {
@@ -123,7 +103,6 @@ function parseProviderSelection(raw: string | undefined, config: GetConfig): Sel
   }
   return {
     mode: 'fusion',
-    origin: 'named',
     names,
     coefficients: parseCoefficients(config),
   };
@@ -168,7 +147,9 @@ export function parseSearchRequest(
   const scalars = new Map<string, string>();
   const includeDomainRaws: string[] = [];
   const excludeDomainRaws: string[] = [];
-  const scoped = new Map<WebId, CliArgument[]>();
+  const extension: CliArgument[] = [];
+  let patchInline: string | undefined;
+  let patchFile: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
@@ -181,40 +162,36 @@ export function parseSearchRequest(
       throw new PreflightError(`无效参数: ${token}`);
     }
 
-    const dotIndex = name.indexOf('.');
-    if (dotIndex !== -1) {
-      const prefix = name.slice(0, dotIndex);
-      const fieldPath = name.slice(dotIndex + 1);
-      if (!isWebProvider(prefix)) {
-        throw new PreflightError(`未知渠道专属参数前缀: --${name}`);
+    const takeRaw = (): string | undefined => {
+      if (eqIndex !== -1) return token.slice(eqIndex + 1);
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        i++;
+        return next;
       }
-      if (!fieldPath) {
-        throw new PreflightError(`缺少专属参数字段名: --${name}`);
+      return undefined;
+    };
+
+    if (name === 'extra-json' || name === 'extra-json-file') {
+      const raw = takeRaw();
+      if (raw === undefined) throw new PreflightError(`缺少参数值: --${name}`);
+      if (name === 'extra-json') {
+        if (patchInline !== undefined) throw new PreflightError('--extra-json 只能出现一次');
+        patchInline = raw;
+      } else {
+        if (patchFile !== undefined) throw new PreflightError('--extra-json-file 只能出现一次');
+        patchFile = raw;
       }
-      let raw: string | undefined;
-      if (eqIndex !== -1) {
-        raw = token.slice(eqIndex + 1);
-      } else if (i + 1 < args.length && !args[i + 1]?.startsWith('--')) {
-        raw = args[++i];
-      }
-      const list = scoped.get(prefix) ?? [];
-      list.push({ path: fieldPath, raw, position: i });
-      scoped.set(prefix, list);
       continue;
     }
 
     if (!COMMON_FLAGS.has(name)) {
-      throw new PreflightError(
-        `未知参数: --${name}（渠道专属参数请使用 --<渠道>.<字段> 格式，如 --exa.type neural）`,
-      );
+      // 点路径与短名都归入单渠道专属选项，稍后按选定渠道统一校验。
+      extension.push({ path: name, raw: takeRaw() });
+      continue;
     }
 
-    let raw: string | undefined;
-    if (eqIndex !== -1) {
-      raw = token.slice(eqIndex + 1);
-    } else if (i + 1 < args.length && !args[i + 1]?.startsWith('--')) {
-      raw = args[++i];
-    }
+    const raw = takeRaw();
     if (raw === undefined) {
       throw new PreflightError(`缺少参数值: --${name}`);
     }
@@ -238,19 +215,29 @@ export function parseSearchRequest(
     throw new PreflightError('缺少搜索词: --search <文本>');
   }
 
-  // 校验专属参数归属：禁止未选择渠道或 all 携带专属参数
-  const selectedSet = new Set<WebId>(selection.names);
-  for (const [provider, tokens] of scoped.entries()) {
-    if (selection.mode === 'fusion' && selection.origin === 'all') {
+  if (patchInline !== undefined && patchFile !== undefined) {
+    throw new PreflightError('--extra-json 与 --extra-json-file 不能同时使用');
+  }
+  const hasPatch = patchInline !== undefined || patchFile !== undefined;
+
+  if (selection.mode === 'fusion') {
+    if (extension.length > 0) {
       throw new PreflightError(
-        `--provider all 不允许渠道专属参数: --${provider}.${tokens[0]?.path ?? ''}`,
+        `多渠道模式（逗号 / all）不支持渠道专属参数: --${extension[0]?.path ?? ''}；请拆成单渠道请求`,
       );
     }
-    if (!selectedSet.has(provider)) {
-      throw new PreflightError(
-        `--${provider}.${tokens[0]?.path ?? ''} 所属渠道未在 --provider 中选择`,
-      );
+    if (hasPatch) {
+      throw new PreflightError('--extra-json / --extra-json-file 仅支持单渠道模式');
     }
+  } else if (hasPatch && extension.length > 0) {
+    throw new PreflightError('--extra-json / --extra-json-file 与渠道专属参数互斥');
+  }
+
+  let patch: Readonly<{ source: 'inline' | 'file'; value: JsonObject }> | undefined;
+  if (patchInline !== undefined) {
+    patch = { source: 'inline', value: parsePatchText(patchInline) };
+  } else if (patchFile !== undefined) {
+    patch = { source: 'file', value: parsePatchText(loadPatchFileSync(patchFile)) };
   }
 
   const limitRaw = scalars.get('limit');
@@ -311,10 +298,20 @@ export function parseSearchRequest(
     dates,
   };
 
+  if (selection.mode === 'fusion') {
+    return {
+      selection,
+      common,
+      providerTimeoutMs: options.providerTimeoutMs,
+      ai: options.ai,
+    };
+  }
+
   return {
     selection,
     common,
-    scoped,
+    extension: extension.length > 0 ? extension : undefined,
+    patch,
     providerTimeoutMs: options.providerTimeoutMs,
     ai: options.ai,
   };

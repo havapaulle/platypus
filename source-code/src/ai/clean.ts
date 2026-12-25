@@ -8,9 +8,6 @@ import { findNewlyAddedLink } from './links.js';
 const DEFAULT_UNIFIED_PROMPT =
   '去除导航、广告、模板噪声及重复语句，保留准确事实与关键信息，不虚构内容、不新增链接。';
 
-const DEFAULT_SPECIAL_PROMPT =
-  '去除导航、广告及重复内容，保留有用事实与来源链接。只返回清洗后的纯文本，不添加解释。';
-
 const DEFAULT_AI_TIMEOUT_SECONDS = 120;
 const MAX_TIMEOUT_MILLISECONDS = 2_147_483_647;
 const MAX_INPUT_BYTES = 64 * 1024;
@@ -210,24 +207,4 @@ export async function cleanUnifiedResults(
       ai_error_log: logPath,
     };
   }
-}
-
-export async function cleanSpecialResponse(
-  content: string,
-  prompt: string | undefined,
-  getConfig: GetConfig,
-  cliTimeout?: string,
-): Promise<string> {
-  const format = getConfig('PLATYPUS_AI_FORMAT');
-  if (format !== 'openai') {
-    throw new AIFailureError('ai_config_error', 'PLATYPUS_AI_FORMAT 必须为 openai');
-  }
-  const instruction = prompt ?? DEFAULT_SPECIAL_PROMPT;
-  const streamEnabled = getConfig('PLATYPUS_AI_STREAMBLE') === 'true';
-  const timeoutMilliseconds = resolveAITimeout(cliTimeout, getConfig);
-  const text = await callWithAITimeout(timeoutMilliseconds, (signal) =>
-    cleanWithOpenAI(instruction, content, getConfig, streamEnabled, signal),
-  );
-  if (!text?.trim()) throw new AIFailureError('ai_invalid_output', 'AI 返回空内容');
-  return text.trim();
 }

@@ -1,9 +1,10 @@
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import {
   type Json,
   type JsonObject,
   type OptionSpec,
+  PreflightError,
   type ProviderExtra,
   ResponseError,
   type WebProviderDescriptor,
@@ -25,21 +26,18 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'text',
     pattern: /^[A-Za-z]{2}$/u,
     patternHint: '必须为 2 位国家代码',
-    scopes: ['single', 'named'],
     help: '国家/地区代码（如 US, CN）',
   },
   {
     flag: 'search_lang',
     path: ['search_lang'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '搜索语言代码（如 en, zh-hans）',
   },
   {
     flag: 'ui_lang',
     path: ['ui_lang'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '界面语言代码',
   },
   {
@@ -47,7 +45,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['safesearch'],
     kind: 'enum',
     choices: ['off', 'moderate', 'strict'],
-    scopes: ['single', 'named'],
     help: '安全搜索过滤',
   },
   {
@@ -55,7 +52,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['result_filter'],
     kind: 'enum',
     choices: ['web', 'news'],
-    scopes: ['single'],
     help: '结果区块类型（单家可切换 news）',
     defaultHint: 'web',
   },
@@ -65,7 +61,6 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'int',
     min: 0,
     max: 9,
-    scopes: ['single'],
     help: '分页偏移量 (0-9)',
   },
 ];
@@ -127,16 +122,11 @@ export const braveDescriptor: WebProviderDescriptor<'brave', BraveExtra, BravePa
       responseKinds: ['web', 'news'],
       requestId: 'safe',
     },
-    decode(tokens, scope) {
-      return decodeScopedArgs<'brave', BraveExtra>(
-        'brave',
-        OPTIONS,
-        PROTECTED_PATHS,
-        tokens,
-        scope,
-      );
+    patchScalarOnly: true,
+    decode(tokens) {
+      return decodeExtensionArgs<'brave', BraveExtra>('brave', OPTIONS, PROTECTED_PATHS, tokens);
     },
-    plan(common, extra, coefficient) {
+    plan(common, extra, coefficient, patch) {
       const time: Record<string, string> = {};
       if (common.dates.lower || common.dates.upper) {
         const from = common.dates.lower ?? '1970-01-01';
@@ -169,8 +159,12 @@ export const braveDescriptor: WebProviderDescriptor<'brave', BraveExtra, BravePa
         defaults,
         generated,
         extra,
+        patch,
       ) as BraveParams;
-      const responseKind = params.result_filter === 'news' ? 'news' : 'web';
+      if (params.result_filter !== 'web' && params.result_filter !== 'news') {
+        throw new PreflightError('Brave result_filter 仅支持 web 或 news');
+      }
+      const responseKind = params.result_filter;
       return {
         ready: true,
         plan: {
@@ -219,8 +213,18 @@ export const braveDescriptor: WebProviderDescriptor<'brave', BraveExtra, BravePa
       }
       const block = plan.responseKind === 'news' ? 'news' : 'web';
       const list = asRecord(root[block]).results;
-      if (root[block] === undefined && asRecord(root.query).more_results_available === false) {
-        return [];
+      const queryObj = asRecord(root.query);
+      if (root[block] === undefined) {
+        if (plan.responseKind === 'news') {
+          // Brave 在 result_filter=news 且无新闻命中时，仍返回 HTTP 200 { type: "search", query: { ... } }
+          // 并省略 news 区块，同时 query.more_results_available 可能反映全网结果而为 true。
+          // 仅合法搜索信封可归一化为空榜，避免缺失或错误 type 在 more_results_available=false 时误判成功。
+          if (root.type === 'search' && Object.keys(queryObj).length > 0) {
+            return [];
+          }
+        } else if (queryObj.more_results_available === false) {
+          return [];
+        }
       }
       if (!Array.isArray(list)) {
         throw new ResponseError('invalid_response', 'missing results array', {

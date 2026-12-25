@@ -1,5 +1,5 @@
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import {
   type Json,
   type JsonObject,
@@ -17,14 +17,12 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['zone'],
     kind: 'enum',
     choices: ['cn', 'intl'],
-    scopes: ['single', 'named'],
     help: '检索区域（cn 或 intl）',
   },
   {
     flag: 'language',
     path: ['language'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '语言代码（如 zh-CN, en-US）',
   },
   {
@@ -32,7 +30,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['format'],
     kind: 'enum',
     choices: ['json', 'markdown'],
-    scopes: ['single'],
     help: '返回正文格式',
     defaultHint: 'markdown',
   },
@@ -42,7 +39,6 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'text',
     pattern: /^[^.\s]+\.[^.\s]+$/u,
     patternHint: '必须为完整的 domain.sub_domain 标签',
-    scopes: ['single'],
     help: '垂直搜索标签',
   },
 ];
@@ -93,16 +89,15 @@ export const anysearchDescriptor: WebProviderDescriptor<
       responseKinds: ['data.results'],
       requestId: 'alwaysSafe',
     },
-    decode(tokens, scope) {
-      return decodeScopedArgs<'anysearch', AnySearchExtra>(
+    decode(tokens) {
+      return decodeExtensionArgs<'anysearch', AnySearchExtra>(
         'anysearch',
         OPTIONS,
         PROTECTED_PATHS,
         tokens,
-        scope,
       );
     },
-    plan(common, extra, coefficient) {
+    plan(common, extra, coefficient, patch) {
       const hasDates = Boolean(common.dates.lower || common.dates.upper);
       const count = computeCandidateCount(common, hasDates);
       const defaults: JsonObject = { format: 'markdown' };
@@ -116,6 +111,7 @@ export const anysearchDescriptor: WebProviderDescriptor<
         defaults,
         generated,
         extra,
+        patch,
       ) as AnySearchParams;
       return {
         ready: true,

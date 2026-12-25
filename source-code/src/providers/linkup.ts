@@ -1,5 +1,5 @@
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import type {
   AuditTime,
   Json,
@@ -16,7 +16,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['depth'],
     kind: 'enum',
     choices: ['flash', 'fast', 'standard', 'deep'],
-    scopes: ['single'],
     help: '检索深度（deep 费用较高，仅单家可用）',
     defaultHint: 'standard',
   },
@@ -24,7 +23,6 @@ const OPTIONS: readonly OptionSpec[] = [
     flag: 'includeImages',
     path: ['includeImages'],
     kind: 'bool',
-    scopes: ['single'],
     help: '是否包含图片结果',
   },
 ];
@@ -80,16 +78,10 @@ export const linkupDescriptor: WebProviderDescriptor<'linkup', LinkupExtra, Link
       responseKinds: ['searchResults'],
       requestId: 'safe',
     },
-    decode(tokens, scope) {
-      return decodeScopedArgs<'linkup', LinkupExtra>(
-        'linkup',
-        OPTIONS,
-        PROTECTED_PATHS,
-        tokens,
-        scope,
-      );
+    decode(tokens) {
+      return decodeExtensionArgs<'linkup', LinkupExtra>('linkup', OPTIONS, PROTECTED_PATHS, tokens);
     },
-    plan(common, extra, coefficient) {
+    plan(common, extra, coefficient, patch) {
       const { lower, upper } = common.dates;
       if ((lower && lower <= '1970-01-01') || (upper && upper <= '1970-01-01')) {
         return {
@@ -131,6 +123,7 @@ export const linkupDescriptor: WebProviderDescriptor<'linkup', LinkupExtra, Link
         defaults,
         generated,
         extra,
+        patch,
       ) as LinkupParams;
       const auditTime: AuditTime = sameDay && upper ? { toDate: upper, single_day: 'local' } : time;
       return {

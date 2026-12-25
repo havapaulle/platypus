@@ -1,5 +1,5 @@
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import {
   type AuditTime,
   type Json,
@@ -18,7 +18,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['mode'],
     kind: 'enum',
     choices: ['fast', 'turbo', 'basic', 'advanced'],
-    scopes: ['single'],
     help: '计费档位（默认 fast 控费，升级档位仅限单家）',
     defaultHint: 'fast',
   },
@@ -26,7 +25,6 @@ const OPTIONS: readonly OptionSpec[] = [
     flag: 'objective',
     path: ['objective'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '检索目标描述',
   },
   {
@@ -34,7 +32,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['max_chars_total'],
     kind: 'int',
     min: 1,
-    scopes: ['single'],
     help: '总摘要字符数上限',
   },
 ];
@@ -80,16 +77,15 @@ export const parallelDescriptor: WebProviderDescriptor<'parallel', ParallelExtra
         responseKinds: ['results'],
         requestId: 'safe',
       },
-      decode(tokens, scope) {
-        return decodeScopedArgs<'parallel', ParallelExtra>(
+      decode(tokens) {
+        return decodeExtensionArgs<'parallel', ParallelExtra>(
           'parallel',
           OPTIONS,
           PROTECTED_PATHS,
           tokens,
-          scope,
         );
       },
-      plan(common, extra, coefficient) {
+      plan(common, extra, coefficient, patch) {
         const hasUpper = Boolean(common.dates.upper);
         const count = computeCandidateCount(common, hasUpper);
 
@@ -132,6 +128,7 @@ export const parallelDescriptor: WebProviderDescriptor<'parallel', ParallelExtra
           defaults,
           generated,
           extra,
+          patch,
         ) as ParallelParams;
         return {
           ready: true,

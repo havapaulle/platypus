@@ -7,7 +7,7 @@
 
 ## 请求
 
-`query` 必填, 其余字段可选, 未指定的字段不补默认值, 由上游使用其默认值 (`max_results` 默认 10, `search_type` 默认 `web`). CLI 选项使用上游字段名; 数组参数传 JSON 字符串.
+`query` 必填, 其余字段可选, 未指定的字段不补默认值, 由上游使用其默认值 (`max_results` 默认 10, `search_type` 默认 `web`). 单渠道 CLI 专属选项使用上游字段名（如 `--search_type`、`--country`）; 数组参数如 `--search_language_filter` 使用重复传参.
 
 客户端校验: `max_results` 为 1-50 整数, 且大于 20 时必须 `search_type=people`; `search_type` 限 `web`/`fast`/`people`; `country` 为 2 位字母; `search_language_filter` 每项为 2 位语言代码, 最多 20 项; `search_domain_filter` 每项不超过 253 字符, 最多 20 项; 四个日期过滤为 MM/DD/YYYY 字符串; `search_recency_filter` 限 `hour`/`day`/`week`/`month`/`year`.
 

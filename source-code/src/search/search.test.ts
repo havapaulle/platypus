@@ -18,17 +18,16 @@ import {
   ALL_PROVIDERS,
   DEFAULT_RRF_COEFFICIENTS,
   REGISTERED_PROVIDER_IDS,
-  SPECIAL_PROVIDER_IDS,
   WEB_PROVIDER_IDS,
-  getSpecialProvider,
   getWebProvider,
 } from '../providers/registry.js';
 import { prepareBatch } from './executor.js';
 import { canonicalUrl } from './filter.js';
 import { parseSearchRequest } from './options.js';
+import { applyPatch, parsePatchText } from './patch.js';
 import { searchService } from './run.js';
 import { formatProviderHelp, mergeProviderParams } from './schema.js';
-import { PreflightError, type UnifiedResponseDTO, type WebId } from './types.js';
+import { PreflightError, ResponseError, type UnifiedResponseDTO, type WebId } from './types.js';
 
 function configFrom(values: Record<string, string | undefined>): GetConfig {
   return (name) => values[name];
@@ -71,7 +70,7 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   });
 }
 
-test('registry exposes 11 web + 2 special providers, excludes ollama and jina', () => {
+test('registry exposes 11 web providers only, excludes ollama, jina, zhihu and doubao', () => {
   assert.deepEqual(WEB_PROVIDER_IDS, [
     'exa',
     'keenable',
@@ -85,17 +84,33 @@ test('registry exposes 11 web + 2 special providers, excludes ollama and jina', 
     'tinyfish',
     'linkup',
   ]);
-  assert.deepEqual(SPECIAL_PROVIDER_IDS, ['doubao', 'zhihu']);
-  assert.equal(ALL_PROVIDERS.length, 13);
+  assert.equal(ALL_PROVIDERS.length, 11);
   assert.equal(REGISTERED_PROVIDER_IDS.includes('ollama' as never), false);
   assert.equal(REGISTERED_PROVIDER_IDS.includes('jina' as never), false);
+  assert.equal(REGISTERED_PROVIDER_IDS.includes('zhihu' as never), false);
+  assert.equal(REGISTERED_PROVIDER_IDS.includes('doubao' as never), false);
   assert.equal(DEFAULT_RRF_COEFFICIENTS.exa, 1.5);
   assert.equal(DEFAULT_RRF_COEFFICIENTS.you, 0.8);
   assert.equal(DEFAULT_RRF_COEFFICIENTS.linkup, 0.5);
 
   const exaHelp = formatProviderHelp(getWebProvider('exa'));
-  assert.match(exaHelp, /--exa\.contents\.text/u);
+  assert.match(exaHelp, /--contents\.text/u);
   assert.match(exaHelp, /PLATYPUS_EXA_API_KEY/u);
+  assert.match(exaHelp, /受保护路径/u);
+  assert.match(exaHelp, /numResults/u);
+
+  const braveHelp = formatProviderHelp(getWebProvider('brave'));
+  assert.match(braveHelp, /--offset/u);
+  assert.match(braveHelp, /范围:0\.\.9/u);
+  assert.match(braveHelp, /freshness/u);
+
+  const epochalHelp = formatProviderHelp(getWebProvider('epochal'));
+  assert.match(epochalHelp, /最多 8 项/u);
+  assert.match(epochalHelp, /最多 7 项/u);
+
+  const keenableHelp = formatProviderHelp(getWebProvider('keenable'));
+  assert.match(keenableHelp, /≤128字符/u);
+  assert.match(keenableHelp, /moderate\/strict 不能与 --disable_cards true 同用/u);
 });
 
 test('D1: --provider is mandatory; PLATYPUS_PRIORITY is ignored; RRF coefficients validated only in fusion', () => {
@@ -206,7 +221,7 @@ test('D2: closed intervals for --after, --before, and --between across all 11 pr
 
   const planFor = <K extends WebId>(id: K, req = reqBetween) => {
     const desc = getWebProvider(id);
-    const extra = desc.web.decode([], 'single');
+    const extra = desc.web.decode([]);
     const res = desc.web.plan(req.common, extra as never, 1);
     assert.equal(res.ready, true);
     return res.plan;
@@ -258,7 +273,7 @@ test('D2: closed intervals for --after, --before, and --between across all 11 pr
   }
 });
 
-test('D4: scoped CLI -> logical JSON preserves types, merges nested leaves, enforces scopes and protected paths', () => {
+test('D4: single-provider short flags preserve types, merge nested leaves, reject protected/multi-provider extras', () => {
   // Epochal: pure numeric query stays string, repeated arrays preserve order
   const epochalReq = makeRequest([
     '--provider',
@@ -267,15 +282,15 @@ test('D4: scoped CLI -> logical JSON preserves types, merges nested leaves, enfo
     '123',
     '--limit',
     '3',
-    '--epochal.languages',
+    '--languages',
     'zh',
-    '--epochal.languages',
+    '--languages',
     'en',
-    '--epochal.categories',
+    '--categories',
     'news',
   ]);
   const epochalDesc = getWebProvider('epochal');
-  const epochalExtra = epochalDesc.web.decode(epochalReq.scoped.get('epochal') ?? [], 'single');
+  const epochalExtra = epochalDesc.web.decode(epochalReq.extension ?? []);
   const epochalPlan = epochalDesc.web.plan(epochalReq.common, epochalExtra, 1);
   assert.equal(epochalPlan.ready, true);
   assert.deepEqual(epochalPlan.plan.params, {
@@ -287,78 +302,999 @@ test('D4: scoped CLI -> logical JSON preserves types, merges nested leaves, enfo
     max_snippet_characters: 1000,
   });
 
-  // Exa: nested leaf merge
+  // Exa: nested leaf merge via short names
   const exaReq = makeRequest([
     '--provider',
     'exa',
     '--search',
     'web',
-    '--exa.contents.highlights',
+    '--contents.highlights',
     'false',
-    '--exa.contents.text',
+    '--contents.text',
     'true',
+    '--type',
+    'neural',
   ]);
   const exaDesc = getWebProvider('exa');
-  const exaExtra = exaDesc.web.decode(exaReq.scoped.get('exa') ?? [], 'single');
+  const exaExtra = exaDesc.web.decode(exaReq.extension ?? []);
   const exaPlan = exaDesc.web.plan(exaReq.common, exaExtra, 1);
   assert.equal(exaPlan.ready, true);
   assert.deepEqual(exaPlan.plan.params, {
     query: 'web',
     numResults: 5,
-    type: 'auto',
+    type: 'neural',
     contents: { highlights: false, text: true },
   });
 
   // Protected path rejected even if --limit not explicitly passed
-  const protectedReq = makeRequest([
+  const protectedReq = makeRequest(['--provider', 'exa', '--search', 'web', '--numResults', '10']);
+  assert.throws(() => prepareBatch(protectedReq, allKeysConfig()), PreflightError);
+
+  // Old provider-prefixed flags are no longer accepted
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest(['--provider', 'exa', '--search', 'policy', '--exa.type', 'neural']),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+
+  // Epochal categories maxItems=7: 7 passes, 8 rejected
+  const sevenCategories = [
+    '--categories',
+    'news',
+    '--categories',
+    'finance',
+    '--categories',
+    'legal',
+    '--categories',
+    'publications',
+    '--categories',
+    'companies',
+    '--categories',
+    'people',
+    '--categories',
+    'maps',
+  ];
+  assert.doesNotThrow(() =>
+    prepareBatch(
+      makeRequest(['--provider', 'epochal', '--search', 'policy', ...sevenCategories]),
+      allKeysConfig(),
+    ),
+  );
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest([
+          '--provider',
+          'epochal',
+          '--search',
+          'policy',
+          ...sevenCategories,
+          '--categories',
+          'news',
+        ]),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+
+  // Exhaustive regression across ALL 57 registered (provider, flag) options (strict superset of
+  // the legacy 24 named-allowed options, including AnySearch language, Brave country/safesearch,
+  // Keenable disable_cards, Perplexity country, Tavily country, TinyFish language & separate location).
+  // Each case verifies: (1) single-provider valid planning passes, (2) comma fusion rejects, (3) all rejects.
+  const allProviderOptionCases: readonly {
+    readonly owner: WebId;
+    readonly peer: WebId;
+    readonly flag: string;
+    readonly value: string;
+    readonly extraSingleArgs?: readonly string[];
+  }[] = [
+    // anysearch (4)
+    { owner: 'anysearch', peer: 'linkup', flag: 'zone', value: 'intl' },
+    { owner: 'anysearch', peer: 'linkup', flag: 'language', value: 'zh-CN' },
+    { owner: 'anysearch', peer: 'linkup', flag: 'format', value: 'markdown' },
+    { owner: 'anysearch', peer: 'linkup', flag: 'tag', value: 'tech.ai' },
+    // brave (6)
+    { owner: 'brave', peer: 'tavily', flag: 'country', value: 'US' },
+    { owner: 'brave', peer: 'tavily', flag: 'search_lang', value: 'en' },
+    { owner: 'brave', peer: 'tavily', flag: 'ui_lang', value: 'en' },
+    { owner: 'brave', peer: 'tavily', flag: 'safesearch', value: 'moderate' },
+    { owner: 'brave', peer: 'tavily', flag: 'result_filter', value: 'news' },
+    { owner: 'brave', peer: 'tavily', flag: 'offset', value: '1' },
+    // epochal (4)
+    { owner: 'epochal', peer: 'tinyfish', flag: 'languages', value: 'zh' },
+    { owner: 'epochal', peer: 'tinyfish', flag: 'location', value: 'CN' },
+    { owner: 'epochal', peer: 'tinyfish', flag: 'categories', value: 'news' },
+    { owner: 'epochal', peer: 'tinyfish', flag: 'include_text', value: 'true' },
+    // exa (8)
+    { owner: 'exa', peer: 'you', flag: 'type', value: 'neural' },
+    { owner: 'exa', peer: 'you', flag: 'category', value: 'news' },
+    { owner: 'exa', peer: 'you', flag: 'userLocation', value: 'US' },
+    { owner: 'exa', peer: 'you', flag: 'contents.highlights', value: 'true' },
+    { owner: 'exa', peer: 'you', flag: 'contents.text', value: 'true' },
+    { owner: 'exa', peer: 'you', flag: 'contents.summary', value: 'true' },
+    { owner: 'exa', peer: 'you', flag: 'useAutoprompt', value: 'true' },
+    { owner: 'exa', peer: 'you', flag: 'livecrawl', value: 'auto' },
+    // keenable (8)
+    { owner: 'keenable', peer: 'perplexity', flag: 'mode', value: 'pro' },
+    { owner: 'keenable', peer: 'perplexity', flag: 'safety_mode', value: 'moderate' },
+    { owner: 'keenable', peer: 'perplexity', flag: 'disable_cards', value: 'true' },
+    { owner: 'keenable', peer: 'perplexity', flag: 'acquired_after', value: '2026-01-01' },
+    { owner: 'keenable', peer: 'perplexity', flag: 'acquired_before', value: '2026-12-25' },
+    { owner: 'keenable', peer: 'perplexity', flag: 'query_time', value: '1700000000' },
+    { owner: 'keenable', peer: 'perplexity', flag: 'session_id', value: 'sess-01' },
+    { owner: 'keenable', peer: 'perplexity', flag: 'objective', value: 'find official docs' },
+    // linkup (2)
+    { owner: 'linkup', peer: 'anysearch', flag: 'depth', value: 'standard' },
+    { owner: 'linkup', peer: 'anysearch', flag: 'includeImages', value: 'false' },
+    // parallel (3)
+    { owner: 'parallel', peer: 'exa', flag: 'mode', value: 'fast' },
+    { owner: 'parallel', peer: 'exa', flag: 'objective', value: 'docs' },
+    { owner: 'parallel', peer: 'exa', flag: 'max_chars_total', value: '2000' },
+    // perplexity (6)
+    { owner: 'perplexity', peer: 'keenable', flag: 'search_type', value: 'web' },
+    { owner: 'perplexity', peer: 'keenable', flag: 'country', value: 'US' },
+    { owner: 'perplexity', peer: 'keenable', flag: 'search_language_filter', value: 'en' },
+    { owner: 'perplexity', peer: 'keenable', flag: 'search_recency_filter', value: 'week' },
+    {
+      owner: 'perplexity',
+      peer: 'keenable',
+      flag: 'last_updated_after_filter',
+      value: '01/15/2026',
+    },
+    {
+      owner: 'perplexity',
+      peer: 'keenable',
+      flag: 'last_updated_before_filter',
+      value: '12/25/2026',
+    },
+    // tavily (6)
+    { owner: 'tavily', peer: 'brave', flag: 'search_depth', value: 'basic' },
+    { owner: 'tavily', peer: 'brave', flag: 'topic', value: 'news' },
+    {
+      owner: 'tavily',
+      peer: 'brave',
+      flag: 'days',
+      value: '3',
+      extraSingleArgs: ['--topic', 'news'],
+    },
+    { owner: 'tavily', peer: 'brave', flag: 'time_range', value: 'week' },
+    { owner: 'tavily', peer: 'brave', flag: 'country', value: 'united states' },
+    { owner: 'tavily', peer: 'brave', flag: 'include_raw_content', value: 'true' },
+    // tinyfish (6)
+    { owner: 'tinyfish', peer: 'epochal', flag: 'language', value: 'zh' },
+    { owner: 'tinyfish', peer: 'epochal', flag: 'location', value: 'CN' },
+    { owner: 'tinyfish', peer: 'epochal', flag: 'page', value: '1' },
+    { owner: 'tinyfish', peer: 'epochal', flag: 'domain_type', value: 'news' },
+    { owner: 'tinyfish', peer: 'epochal', flag: 'recency_minutes', value: '60' },
+    { owner: 'tinyfish', peer: 'epochal', flag: 'purpose', value: 'research' },
+    // you (4)
+    { owner: 'you', peer: 'exa', flag: 'country', value: 'CN' },
+    { owner: 'you', peer: 'exa', flag: 'language', value: 'ZH-HANS' },
+    { owner: 'you', peer: 'exa', flag: 'safesearch', value: 'moderate' },
+    { owner: 'you', peer: 'exa', flag: 'extraction.extraction_mode', value: 'highlights' },
+  ];
+
+  const registeredPairs = new Set<string>();
+  for (const id of WEB_PROVIDER_IDS) {
+    for (const spec of getWebProvider(id).options) {
+      registeredPairs.add(`${id}:${spec.flag}`);
+    }
+  }
+  const testedPairs = new Set(allProviderOptionCases.map((c) => `${c.owner}:${c.flag}`));
+  assert.equal(allProviderOptionCases.length, 57);
+  assert.deepEqual(testedPairs, registeredPairs);
+
+  for (const item of allProviderOptionCases) {
+    const flagArgs = [`--${item.flag}`, item.value];
+    // 1. Single-provider accepts the valid option and produces a ready plan
+    const singleReq = makeRequest([
+      '--provider',
+      item.owner,
+      '--search',
+      'policy',
+      ...(item.extraSingleArgs ?? []),
+      ...flagArgs,
+    ]);
+    const singleEntries = prepareBatch(singleReq, allKeysConfig());
+    assert.equal(singleEntries.length, 1);
+    assert.equal(singleEntries[0]?.kind, 'ready');
+
+    // 2. Comma multi-provider rejects it before any provider execution
+    assert.throws(
+      () =>
+        makeRequest([
+          '--provider',
+          `${item.owner},${item.peer}`,
+          '--search',
+          'policy',
+          ...flagArgs,
+        ]),
+      PreflightError,
+    );
+
+    // 3. Full fusion (all) rejects it
+    assert.throws(
+      () => makeRequest(['--provider', 'all', '--search', 'policy', ...flagArgs]),
+      PreflightError,
+    );
+  }
+
+  // --provider must not name removed special channels
+  assert.throws(() => makeRequest(['--provider', 'zhihu', '--search', 'node']), PreflightError);
+  assert.throws(() => makeRequest(['--provider', 'doubao', '--search', 'node']), PreflightError);
+
+  // Bare unknown flags and protected paths rejected at decode time
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest(['--provider', 'exa', '--search', 'policy', '--numResults', '5']),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest(['--provider', 'exa', '--search', 'policy', '--notAField', '5']),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+
+  // Order independence: dedicated flags before --provider produce identical payload
+  const reorderedReq = makeRequest([
+    '--type',
+    'neural',
+    '--contents.text',
+    'true',
+    '--contents.highlights',
+    'false',
     '--provider',
     'exa',
     '--search',
     'web',
-    '--exa.numResults',
-    '10',
   ]);
-  assert.throws(() => prepareBatch(protectedReq, allKeysConfig()), PreflightError);
+  const reorderedExtra = exaDesc.web.decode(reorderedReq.extension ?? []);
+  const reorderedPlan = exaDesc.web.plan(reorderedReq.common, reorderedExtra, 1);
+  assert.equal(reorderedPlan.ready, true);
+  assert.deepEqual(reorderedPlan.plan.params, exaPlan.plan.params);
 
-  // Named fusion allows safe params (--you.country) and leaves exa untouched
-  const namedReq = makeRequest([
-    '--provider',
-    'exa,you',
-    '--search',
-    'policy',
-    '--you.country',
-    'CN',
-  ]);
-  assert.doesNotThrow(() => prepareBatch(namedReq, allKeysConfig()));
+  // Value starting with -- works with = syntax
+  const dashValReq = makeRequest(['--provider', 'exa', '--search=--flag-like']);
+  assert.equal(dashValReq.common.query, '--flag-like');
 
-  // Named fusion rejects single-only paid/text params (--exa.contents.text)
-  const unsafeNamedReq = makeRequest([
-    '--provider',
-    'exa,you',
-    '--search',
-    'policy',
-    '--exa.contents.text',
-    'true',
-  ]);
-  assert.throws(() => prepareBatch(unsafeNamedReq, allKeysConfig()), PreflightError);
-
-  // all rejects any scoped param
+  // Named multi-provider does not downgrade to single even if only one provider is configured
+  const onlyExaCfg = configFrom({ PLATYPUS_EXA_API_KEY: 'key-exa' });
   assert.throws(
-    () => makeRequest(['--provider', 'all', '--search', 'policy', '--you.country', 'CN']),
+    () =>
+      makeRequest(['--provider', 'exa,you', '--search', 'policy', '--type', 'neural'], onlyExaCfg),
+    PreflightError,
+  );
+  assert.throws(
+    () =>
+      makeRequest(
+        ['--provider', 'exa,you', '--search', 'policy', '--you.country', 'CN'],
+        onlyExaCfg,
+      ),
     PreflightError,
   );
 
-  // Unselected provider scoped param rejected
+  // Invalid path segment error uses short flag without legacy provider prefix
   assert.throws(
-    () => makeRequest(['--provider', 'exa', '--search', 'policy', '--you.country', 'CN']),
+    () =>
+      prepareBatch(
+        makeRequest(['--provider', 'exa', '--search', 'web', '--.bad', '1']),
+        allKeysConfig(),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof PreflightError);
+      assert.equal(err.message.includes('--exa.'), false);
+      return true;
+    },
+  );
+});
+
+test('patch: single-provider --extra-json is protected, bounded, and rejects escape attempts', () => {
+  const exaDesc = getWebProvider('exa');
+  const patch = parsePatchText('{"livecrawl":"always"}');
+  assert.deepEqual({ ...patch }, { livecrawl: 'always' });
+  const exaBaseExtra = exaDesc.web.decode([]);
+  const patched = exaDesc.web.plan(
+    makeRequest(['--provider', 'exa', '--search', 'web']).common,
+    exaBaseExtra,
+    1,
+    {
+      patch,
+      protectedPaths: exaDesc.protectedPaths,
+      scalarOnly: false,
+    },
+  );
+  assert.equal(patched.ready, true);
+  assert.equal(patched.plan.params.livecrawl, 'always');
+  // Defaults sibling leaves preserved when a nested object is patched
+  const contentsPatch = parsePatchText('{"contents":{"summary":true}}');
+  const exaPatched = exaDesc.web.plan(
+    makeRequest(['--provider', 'exa', '--search', 'web']).common,
+    exaBaseExtra,
+    1,
+    { patch: contentsPatch, protectedPaths: exaDesc.protectedPaths, scalarOnly: false },
+  );
+  assert.equal(exaPatched.ready, true);
+  assert.deepEqual(exaPatched.plan.params.contents, { highlights: true, summary: true });
+
+  // Protected and generated paths are rejected
+  assert.throws(
+    () =>
+      exaDesc.web.plan(
+        makeRequest(['--provider', 'exa', '--search', 'web']).common,
+        exaBaseExtra,
+        1,
+        {
+          patch: parsePatchText('{"query":"other"}'),
+          protectedPaths: exaDesc.protectedPaths,
+          scalarOnly: false,
+        },
+      ),
     PreflightError,
   );
 
-  // Bare unknown flags rejected
+  // Transport/auth fields are rejected
+  assert.throws(() => parsePatchText('{"Authorization":"Bearer x"}'), PreflightError);
+  assert.throws(() => parsePatchText('{"base_url":"https://evil.test"}'), PreflightError);
+  assert.throws(() => parsePatchText('{"api_key":"x"}'), PreflightError);
+  // Duplicate members, trailing content, arrays, and __proto__ are rejected
+  assert.throws(() => parsePatchText('{"a":1,"a":2}'), PreflightError);
+  assert.throws(() => parsePatchText('{"a":1} {}'), PreflightError);
+  assert.throws(() => parsePatchText('[1,2]'), PreflightError);
+  assert.throws(() => parsePatchText('{"__proto__":{"x":1}}'), PreflightError);
+
+  // Patch is single-mode only and mutually exclusive with dedicated params
   assert.throws(
-    () => makeRequest(['--provider', 'exa', '--search', 'policy', '--numResults', '5']),
+    () =>
+      makeRequest([
+        '--provider',
+        'exa,tavily',
+        '--search',
+        'web',
+        '--extra-json',
+        '{"livecrawl":"always"}',
+      ]),
     PreflightError,
   );
+  assert.throws(
+    () =>
+      makeRequest([
+        '--provider',
+        'exa',
+        '--search',
+        'web',
+        '--type',
+        'neural',
+        '--extra-json',
+        '{"livecrawl":"always"}',
+      ]),
+    PreflightError,
+  );
+
+  // GET providers only accept top-level scalars
+  const braveDesc = getWebProvider('brave');
+  const braveBaseExtra = braveDesc.web.decode([]);
+  assert.throws(
+    () =>
+      braveDesc.web.plan(
+        makeRequest(['--provider', 'brave', '--search', 'web']).common,
+        braveBaseExtra,
+        1,
+        {
+          patch: parsePatchText('{"extra":{"nested":true}}'),
+          protectedPaths: braveDesc.protectedPaths,
+          scalarOnly: true,
+        },
+      ),
+    PreflightError,
+  );
+  const braveOk = braveDesc.web.plan(
+    makeRequest(['--provider', 'brave', '--search', 'web']).common,
+    braveBaseExtra,
+    1,
+    {
+      patch: parsePatchText('{"safesearch":"strict","result_filter":"news"}'),
+      protectedPaths: braveDesc.protectedPaths,
+      scalarOnly: true,
+    },
+  );
+  assert.equal(braveOk.ready, true);
+  assert.equal(braveOk.plan.params.safesearch, 'strict');
+  assert.equal(braveOk.plan.responseKind, 'news');
+
+  // Brave rejects unparseable result_filter values via patch
+  assert.throws(
+    () =>
+      braveDesc.web.plan(
+        makeRequest(['--provider', 'brave', '--search', 'web']).common,
+        braveBaseExtra,
+        1,
+        {
+          patch: parsePatchText('{"result_filter":"videos"}'),
+          protectedPaths: braveDesc.protectedPaths,
+          scalarOnly: true,
+        },
+      ),
+    PreflightError,
+  );
+
+  // GET rejects null and array values
+  for (const badGet of ['{"extra":null}', '{"extra":[1,2]}']) {
+    assert.throws(
+      () =>
+        braveDesc.web.plan(
+          makeRequest(['--provider', 'brave', '--search', 'web']).common,
+          braveBaseExtra,
+          1,
+          {
+            patch: parsePatchText(badGet),
+            protectedPaths: braveDesc.protectedPaths,
+            scalarOnly: true,
+          },
+        ),
+      PreflightError,
+    );
+  }
+
+  // Unknown upstream business field reaches final payload while keeping defaults & generated fields
+  const unknownPatch = parsePatchText('{"futureField":"v3","contents":{"text":true}}');
+  const exaUnknown = exaDesc.web.plan(
+    makeRequest(['--provider', 'exa', '--search', 'web', '--limit', '4']).common,
+    exaBaseExtra,
+    1,
+    { patch: unknownPatch, protectedPaths: exaDesc.protectedPaths, scalarOnly: false },
+  );
+  assert.equal(exaUnknown.ready, true);
+  assert.deepEqual(exaUnknown.plan.params, {
+    type: 'auto',
+    query: 'web',
+    numResults: 4,
+    futureField: 'v3',
+    contents: { highlights: true, text: true },
+  });
+
+  // Object vs non-object overwrite is rejected (no swallowing)
+  for (const collide of [
+    '{"contents":true}',
+    '{"contents":null}',
+    '{"contents":[]}',
+    '{"type":{"nested":1}}',
+  ]) {
+    assert.throws(
+      () =>
+        exaDesc.web.plan(
+          makeRequest(['--provider', 'exa', '--search', 'web']).common,
+          exaBaseExtra,
+          1,
+          {
+            patch: parsePatchText(collide),
+            protectedPaths: exaDesc.protectedPaths,
+            scalarOnly: false,
+          },
+        ),
+      PreflightError,
+    );
+  }
+
+  // Parallel protects entire advanced_settings; Linkup protects outputType
+  const parallelDesc = getWebProvider('parallel');
+  for (const badParallel of [
+    '{"advanced_settings":{"new_leaf":1}}',
+    '{"advanced_settings":{}}',
+    '{"advanced_settings":null}',
+  ]) {
+    assert.throws(
+      () =>
+        parallelDesc.web.plan(
+          makeRequest(['--provider', 'parallel', '--search', 'web']).common,
+          parallelDesc.web.decode([]),
+          1,
+          {
+            patch: parsePatchText(badParallel),
+            protectedPaths: parallelDesc.protectedPaths,
+            scalarOnly: false,
+          },
+        ),
+      PreflightError,
+    );
+  }
+  const linkupDesc = getWebProvider('linkup');
+  assert.throws(
+    () =>
+      linkupDesc.web.plan(
+        makeRequest(['--provider', 'linkup', '--search', 'web']).common,
+        linkupDesc.web.decode([]),
+        1,
+        {
+          patch: parsePatchText('{"outputType":"sourcedAnswer"}'),
+          protectedPaths: linkupDesc.protectedPaths,
+          scalarOnly: false,
+        },
+      ),
+    PreflightError,
+  );
+
+  // Nested forbidden fields inside arrays & streaming variants rejected; invalid escapes do not leak raw parser errors
+  assert.throws(() => parsePatchText('{"items":[{"api_key":"secret"}]}'), PreflightError);
+  assert.throws(() => parsePatchText('{"items":[{"X-Api-Key":"secret"}]}'), PreflightError);
+  assert.throws(
+    () => parsePatchText('{"items":[{"webhook_url":"https://evil.test"}]}'),
+    PreflightError,
+  );
+  assert.throws(() => parsePatchText('{"streaming":true}'), PreflightError);
+  assert.throws(() => parsePatchText('{"a":1e999}'), PreflightError);
+  // Depth boundary: root is depth 1, max depth 16 passes (both empty {} and with scalar/array), depth 17 rejected
+  const depth16Empty = `${'{"a":'.repeat(15)}{}${'}'.repeat(15)}`;
+  const depth16Scalar = `${'{"a":'.repeat(16)}1${'}'.repeat(16)}`;
+  const depth16Array = `${'{"a":'.repeat(15)}[]${'}'.repeat(15)}`;
+  const depth17Empty = `${'{"a":'.repeat(16)}{}${'}'.repeat(16)}`;
+  const depth17Scalar = `${'{"a":'.repeat(17)}1${'}'.repeat(17)}`;
+  const depth17Array = `${'{"a":'.repeat(16)}[]${'}'.repeat(16)}`;
+  assert.doesNotThrow(() => parsePatchText(depth16Empty));
+  assert.doesNotThrow(() => parsePatchText(depth16Scalar));
+  assert.doesNotThrow(() => parsePatchText(depth16Array));
+  assert.throws(() => parsePatchText(depth17Empty), PreflightError);
+  assert.throws(() => parsePatchText(depth17Scalar), PreflightError);
+  assert.throws(() => parsePatchText(depth17Array), PreflightError);
+
+  // Patch errors must NEVER echo input field names, parent keys, or values
+  const assertNoEcho = (fn: () => unknown, forbiddenTokens: readonly string[]) => {
+    assert.throws(fn, (err: unknown) => {
+      assert.ok(err instanceof PreflightError);
+      for (const token of forbiddenTokens) {
+        assert.equal(
+          err.message.includes(token),
+          false,
+          `error message unexpectedly echoed "${token}": ${err.message}`,
+        );
+      }
+      return true;
+    });
+  };
+  assertNoEcho(() => parsePatchText('{"a":"\\qSECRET_MARKER"}'), ['SECRET_MARKER']);
+  assertNoEcho(
+    () => parsePatchText('{"DOT_MARKER.sub":"VAL_MARKER"}'),
+    ['DOT_MARKER', 'VAL_MARKER'],
+  );
+  assertNoEcho(
+    () => parsePatchText('{"ARR_PARENT_MARKER":[{"api_key":"VAL_MARKER"}]}'),
+    ['ARR_PARENT_MARKER', 'api_key', 'VAL_MARKER'],
+  );
+  assertNoEcho(
+    () => parsePatchText('{"EMPTY_PARENT_MARKER":{"":"VAL_MARKER"}}'),
+    ['EMPTY_PARENT_MARKER', 'VAL_MARKER'],
+  );
+  assertNoEcho(
+    () => parsePatchText('{"PROTO_PARENT_MARKER":{"__proto__":{"x":"VAL_MARKER"}}}'),
+    ['PROTO_PARENT_MARKER', '__proto__', 'VAL_MARKER'],
+  );
+  assertNoEcho(
+    () =>
+      braveDesc.web.plan(
+        makeRequest(['--provider', 'brave', '--search', 'web']).common,
+        braveBaseExtra,
+        1,
+        {
+          patch: parsePatchText('{"BRAVE_NONSCALAR_MARKER":{"nested":"VAL_MARKER"}}'),
+          protectedPaths: braveDesc.protectedPaths,
+          scalarOnly: true,
+        },
+      ),
+    ['BRAVE_NONSCALAR_MARKER', 'VAL_MARKER'],
+  );
+  assertNoEcho(
+    () =>
+      parallelDesc.web.plan(
+        makeRequest(['--provider', 'parallel', '--search', 'web']).common,
+        parallelDesc.web.decode([]),
+        1,
+        {
+          patch: parsePatchText('{"advanced_settings":{"SUBKEY_MARKER":"VAL_MARKER"}}'),
+          protectedPaths: parallelDesc.protectedPaths,
+          scalarOnly: false,
+        },
+      ),
+    ['SUBKEY_MARKER', 'VAL_MARKER'],
+  );
+  assertNoEcho(
+    () =>
+      applyPatch(
+        { contents: { highlights: true } },
+        { query: 'web' },
+        {
+          patch: parsePatchText('{"contents":"COLLIDE_VAL_MARKER"}'),
+          protectedPaths: [],
+          scalarOnly: false,
+        },
+      ),
+    ['contents', 'COLLIDE_VAL_MARKER'],
+  );
+
+  // Brave news response handling: empty news block on valid search envelope returns [],
+  // populated news block extracts news rows, and malformed response still throws invalid_response
+  const braveNewsPlanRes = braveDesc.web.plan(
+    makeRequest(['--provider', 'brave', '--search', 'Node.js']).common,
+    braveDesc.web.decode([{ path: 'result_filter', raw: 'news' }]),
+    1,
+  );
+  assert.equal(braveNewsPlanRes.ready, true);
+  assert.deepEqual(
+    braveDesc.web.extractRows(
+      {
+        status: 200,
+        body: { type: 'search', query: { original: 'Node.js', more_results_available: true } },
+      },
+      braveNewsPlanRes.plan,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    braveDesc.web.extractRows(
+      {
+        status: 200,
+        body: { type: 'search', query: { original: 'Node.js', more_results_available: false } },
+      },
+      braveNewsPlanRes.plan,
+    ),
+    [],
+  );
+  assert.equal(
+    braveDesc.web.extractRows(
+      {
+        status: 200,
+        body: {
+          type: 'search',
+          query: { original: 'world news', more_results_available: true },
+          web: { results: [] },
+          news: {
+            type: 'news',
+            results: [
+              { title: 'Headline', url: 'https://example.com/news/1', description: 'Body' },
+            ],
+          },
+        },
+      },
+      braveNewsPlanRes.plan,
+    ).length,
+    1,
+  );
+  const isInvalidResponse = (err: unknown): boolean =>
+    err instanceof ResponseError &&
+    err.kind === 'invalid_response' &&
+    /missing results array/u.test(err.message);
+  assert.throws(
+    () => braveDesc.web.extractRows({ status: 200, body: {} }, braveNewsPlanRes.plan),
+    isInvalidResponse,
+  );
+  assert.throws(
+    () =>
+      braveDesc.web.extractRows(
+        {
+          status: 200,
+          body: { type: 'search', query: { original: 'x' }, news: { results: 'bad' } },
+        },
+        braveNewsPlanRes.plan,
+      ),
+    isInvalidResponse,
+  );
+  // Missing or wrong top-level type must fail even when query.more_results_available === false
+  assert.throws(
+    () =>
+      braveDesc.web.extractRows(
+        {
+          status: 200,
+          body: { query: { original: 'Node.js', more_results_available: false } },
+        },
+        braveNewsPlanRes.plan,
+      ),
+    isInvalidResponse,
+  );
+  assert.throws(
+    () =>
+      braveDesc.web.extractRows(
+        {
+          status: 200,
+          body: { type: 'error', query: { original: 'Node.js', more_results_available: false } },
+        },
+        braveNewsPlanRes.plan,
+      ),
+    isInvalidResponse,
+  );
+  assert.throws(
+    () =>
+      braveDesc.web.extractRows(
+        {
+          status: 200,
+          body: { type: 'error', query: { original: 'Node.js', more_results_available: true } },
+        },
+        braveNewsPlanRes.plan,
+      ),
+    isInvalidResponse,
+  );
+  assert.throws(
+    () =>
+      braveDesc.web.extractRows(
+        { status: 200, body: { type: 'search', query: {} } },
+        braveNewsPlanRes.plan,
+      ),
+    isInvalidResponse,
+  );
+  // Web response still requires web.results unless more_results_available === false
+  const braveWebPlanRes = braveDesc.web.plan(
+    makeRequest(['--provider', 'brave', '--search', 'Node.js']).common,
+    braveBaseExtra,
+    1,
+  );
+  assert.equal(braveWebPlanRes.ready, true);
+  assert.throws(
+    () =>
+      braveDesc.web.extractRows(
+        { status: 200, body: { type: 'search', query: { more_results_available: true } } },
+        braveWebPlanRes.plan,
+      ),
+    isInvalidResponse,
+  );
+  assert.deepEqual(
+    braveDesc.web.extractRows(
+      { status: 200, body: { type: 'search', query: { more_results_available: false } } },
+      braveWebPlanRes.plan,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    braveDesc.web.extractRows(
+      { status: 200, body: { query: { more_results_available: false } } },
+      braveWebPlanRes.plan,
+    ),
+    [],
+  );
+
+  // Known cross-field / date constraints are enforced on --extra-json too
+  const tavilyDesc = getWebProvider('tavily');
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest(['--provider', 'tavily', '--search', 'news', '--extra-json', '{"days":3}']),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest([
+          '--provider',
+          'tavily',
+          '--search',
+          'news',
+          '--after',
+          '2026-01-01',
+          '--extra-json',
+          '{"topic":"news","days":3}',
+        ]),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest([
+          '--provider',
+          'tavily',
+          '--search',
+          'news',
+          '--after',
+          '2026-01-01',
+          '--extra-json',
+          '{"time_range":"week"}',
+        ]),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+  const tavilyOk = tavilyDesc.web.plan(
+    makeRequest(['--provider', 'tavily', '--search', 'news']).common,
+    tavilyDesc.web.decode([]),
+    1,
+    {
+      patch: parsePatchText('{"topic":"news","days":3}'),
+      protectedPaths: tavilyDesc.protectedPaths,
+      scalarOnly: false,
+    },
+  );
+  assert.equal(tavilyOk.ready, true);
+  assert.equal(tavilyOk.plan.params.days, 3);
+
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest([
+          '--provider',
+          'tinyfish',
+          '--search',
+          'news',
+          '--after',
+          '2026-01-01',
+          '--extra-json',
+          '{"recency_minutes":60}',
+        ]),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest([
+          '--provider',
+          'tinyfish',
+          '--search',
+          'paper',
+          '--after',
+          '2026-01-01',
+          '--extra-json',
+          '{"domain_type":"research_paper"}',
+        ]),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest([
+          '--provider',
+          'perplexity',
+          '--search',
+          'news',
+          '--after',
+          '2026-01-01',
+          '--extra-json',
+          '{"search_recency_filter":"week"}',
+        ]),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+  assert.throws(
+    () =>
+      prepareBatch(
+        makeRequest([
+          '--provider',
+          'keenable',
+          '--search',
+          'docs',
+          '--extra-json',
+          '{"safety_mode":"strict","disable_cards":true}',
+        ]),
+        allKeysConfig(),
+      ),
+    PreflightError,
+  );
+
+  // Ancestor vs sibling leaf protection in applyPatch: protected "a.b" allows {"a":{"c":1}}, rejects empty/null/array/descendant
+  const siblingResult = applyPatch(
+    { a: { b: 1 } },
+    { a: { b: 1 } },
+    { patch: parsePatchText('{"a":{"c":2}}'), protectedPaths: ['a.b'], scalarOnly: false },
+  );
+  assert.deepEqual(siblingResult, { a: { b: 1, c: 2 } });
+  for (const badAncestor of [
+    '{"a":{}}',
+    '{"a":null}',
+    '{"a":[]}',
+    '{"a":"x"}',
+    '{"a":{"b":2}}',
+    '{"a":{"b":{"sub":1}}}',
+  ]) {
+    assert.throws(
+      () =>
+        applyPatch(
+          { a: { b: 1 } },
+          { a: { b: 1 } },
+          { patch: parsePatchText(badAncestor), protectedPaths: ['a.b'], scalarOnly: false },
+        ),
+      PreflightError,
+    );
+  }
+
+  // Multi-provider rejects --extra-json-file BEFORE attempting to read the file
+  assert.throws(
+    () =>
+      makeRequest([
+        '--provider',
+        'exa,tavily',
+        '--search',
+        'web',
+        '--extra-json-file',
+        '/definitely/does/not/exist.json',
+      ]),
+    (err: unknown) => {
+      assert.ok(err instanceof PreflightError);
+      assert.match(err.message, /仅支持单渠道模式/u);
+      return true;
+    },
+  );
+  // --extra-json and --extra-json-file mutually exclusive; duplicate rejected
+  assert.throws(
+    () =>
+      makeRequest([
+        '--provider',
+        'exa',
+        '--search',
+        'web',
+        '--extra-json',
+        '{"a":1}',
+        '--extra-json',
+        '{"b":2}',
+      ]),
+    PreflightError,
+  );
+  assert.throws(
+    () =>
+      makeRequest([
+        '--provider',
+        'exa',
+        '--search',
+        'web',
+        '--extra-json',
+        '{"a":1}',
+        '--extra-json-file',
+        '/tmp/x.json',
+      ]),
+    PreflightError,
+  );
+});
+
+test('patch file: --extra-json-file validates regular UTF-8 files, rejects URLs, devices, invalid UTF-8 and oversized files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'platypus-patch-'));
+  try {
+    const validFile = join(dir, 'patch.json');
+    await writeFile(validFile, '{"livecrawl":"always","future_opt":42}', 'utf8');
+    const req = makeRequest([
+      '--provider',
+      'exa',
+      '--search',
+      'web',
+      '--extra-json-file',
+      validFile,
+    ]);
+    assert.equal(req.selection.mode, 'single');
+    assert.equal(req.patch?.source, 'file');
+    assert.deepEqual({ ...req.patch?.value }, { livecrawl: 'always', future_opt: 42 });
+
+    const invalidUtf8 = join(dir, 'bad-utf8.json');
+    await writeFile(invalidUtf8, Buffer.from([0x7b, 0x22, 0xff, 0xfe, 0x22, 0x3a, 0x31, 0x7d]));
+    assert.throws(
+      () => makeRequest(['--provider', 'exa', '--search', 'web', '--extra-json-file', invalidUtf8]),
+      PreflightError,
+    );
+
+    const bigFile = join(dir, 'big.json');
+    await writeFile(bigFile, `{"a":"${'x'.repeat(70 * 1024)}"}`, 'utf8');
+    assert.throws(
+      () => makeRequest(['--provider', 'exa', '--search', 'web', '--extra-json-file', bigFile]),
+      PreflightError,
+    );
+
+    for (const badPath of [dir, '/dev/null', 'https://example.com/a.json', 'file:///etc/passwd']) {
+      assert.throws(
+        () => makeRequest(['--provider', 'exa', '--search', 'web', '--extra-json-file', badPath]),
+        PreflightError,
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('domains: repeated flags and JSON arrays, Brave 400-char boundary, TinyFish 1000-char CSV boundary', () => {
@@ -392,7 +1328,7 @@ test('domains: repeated flags and JSON arrays, Brave 400-char boundary, TinyFish
 
   // Brave <= 400 vs > 400
   const braveDesc = getWebProvider('brave');
-  const shortPlan = braveDesc.web.plan(reqRepeat.common, braveDesc.web.decode([], 'single'), 1);
+  const shortPlan = braveDesc.web.plan(reqRepeat.common, braveDesc.web.decode([]), 1);
   assert.equal(shortPlan.ready, true);
   assert.equal(shortPlan.plan.params.q, 'release (site:nodejs.org OR site:python.org)');
 
@@ -405,7 +1341,7 @@ test('domains: repeated flags and JSON arrays, Brave 400-char boundary, TinyFish
     '--include_domains',
     'nodejs.org',
   ]);
-  const longPlan = braveDesc.web.plan(longReq.common, braveDesc.web.decode([], 'single'), 1);
+  const longPlan = braveDesc.web.plan(longReq.common, braveDesc.web.decode([]), 1);
   assert.equal(longPlan.ready, true);
   assert.equal(longPlan.plan.params.q, longQuery);
 });
@@ -866,41 +1802,36 @@ test('F2 + F4 + F5 + F6: request_id redaction, cross-field/date validation, inva
   assert.equal(resShort.providers.exa?.reason, 'HTTP 403');
   assert.equal(JSON.stringify(resShort).includes(shortSecret), false);
 
-  // F4 / D4: Exa supports --exa.type deep in single mode, but rejects --exa.type in multi-provider mode
+  // F4 / D4: Exa supports --type deep in single mode, but rejects dedicated params in multi-provider mode
   const exaDeepReq = makeRequest([
     '--provider',
     'exa',
     '--search',
     'deep test',
-    '--exa.type',
+    '--type',
     'deep',
-    '--exa.userLocation',
+    '--userLocation',
     'US',
-    '--exa.category',
+    '--category',
     'people',
   ]);
   const exaDesc = getWebProvider('exa');
-  const exaExtra = exaDesc.web.decode(exaDeepReq.scoped.get('exa') ?? [], 'single');
+  const exaExtra = exaDesc.web.decode(exaDeepReq.extension ?? []);
   const exaPlan = exaDesc.web.plan(exaDeepReq.common, exaExtra, 1);
   assert.equal(exaPlan.ready, true);
   assert.equal(exaPlan.plan.params.type, 'deep');
   assert.equal(exaPlan.plan.params.userLocation, 'US');
   assert.equal(exaPlan.plan.params.category, 'people');
 
-  const exaMultiDeepReq = makeRequest([
-    '--provider',
-    'exa,tavily',
-    '--search',
-    'deep multi',
-    '--exa.type',
-    'deep',
-  ]);
-  assert.throws(() => prepareBatch(exaMultiDeepReq, allKeysConfig()), PreflightError);
+  assert.throws(
+    () => makeRequest(['--provider', 'exa,tavily', '--search', 'deep multi', '--type', 'deep']),
+    PreflightError,
+  );
 
   // F6 type-level check: provider-bound E & P reject cross-provider extra and plan (including structurally similar Tavily vs Perplexity)
   const tavilyDesc = getWebProvider('tavily');
   const perplexityDesc = getWebProvider('perplexity');
-  const tavilyExtra = tavilyDesc.web.decode([], 'single');
+  const tavilyExtra = tavilyDesc.web.decode([]);
   const tavilyPlanRes = tavilyDesc.web.plan(exaDeepReq.common, tavilyExtra, 1);
   assert.equal(tavilyPlanRes.ready, true);
   const _typeCheckCrossParams = (ctx: Parameters<typeof exaDesc.web.buildRequest>[1]) => {
@@ -926,23 +1857,16 @@ test('F2 + F4 + F5 + F6: request_id redaction, cross-field/date validation, inva
     'tavily',
     '--search',
     'news',
-    '--tavily.topic',
+    '--topic',
     'general',
-    '--tavily.days',
+    '--days',
     '3',
   ]);
   assert.throws(() => prepareBatch(badTavilyDays, allKeysConfig()), PreflightError);
 
   // F5: Perplexity last_updated_after_filter rejects invalid calendar date even when unconfigured
   const badPplxDate = makeRequest(
-    [
-      '--provider',
-      'perplexity',
-      '--search',
-      'date',
-      '--perplexity.last_updated_after_filter',
-      '02/31/2024',
-    ],
+    ['--provider', 'perplexity', '--search', 'date', '--last_updated_after_filter', '02/31/2024'],
     configFrom({}),
   );
   assert.throws(() => prepareBatch(badPplxDate, configFrom({})), PreflightError);
@@ -981,7 +1905,7 @@ test('F2 + F4 + F5 + F6: request_id redaction, cross-field/date validation, inva
   }, TypeError);
 });
 
-test('Refactor3: F2 field-name overlap & model label redaction, F3 comma/paren/ref links, special provider content extraction', async () => {
+test('Refactor3: F2 field-name overlap & model label redaction, F3 comma/paren/ref links', async () => {
   type R3Mode =
     | 'http400_field_overlap'
     | 'http200_field_overlap'
@@ -1153,64 +2077,6 @@ test('Refactor3: F2 field-name overlap & model label redaction, F3 comma/paren/r
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-
-  // Special providers (zhihu & doubao): extractCleanableContent strips metadata, query, rank, requestId
-  const zhihu = getSpecialProvider('zhihu');
-  const zhihuRaw = JSON.stringify({
-    id: 'chatcmpl-meta-id-123',
-    model: 'zhida-fast-1p5',
-    query: 'ZHIHU_QUERY_MARKER',
-    rank: 99,
-    choices: [{ index: 0, message: { role: 'assistant', content: '知乎正文回答内容' } }],
-    usage: { total_tokens: 42 },
-  });
-  const zhihuCleanable = zhihu.extractCleanableContent(zhihuRaw);
-  assert.equal(zhihuCleanable, '知乎正文回答内容');
-  assert.equal(zhihuCleanable?.includes('ZHIHU_QUERY_MARKER'), false);
-  assert.equal(zhihuCleanable?.includes('chatcmpl-meta-id-123'), false);
-  assert.equal(zhihu.extractCleanableContent('{}'), null);
-
-  const doubao = getSpecialProvider('doubao');
-  const doubaoRaw = JSON.stringify({
-    ResponseMetadata: { RequestId: 'req-doubao-meta-999' },
-    query: 'DOUBAO_QUERY_MARKER',
-    rank: 77,
-    Result: {
-      ErrorCode: 0,
-      TotalDocCount: 10,
-      Documents: [
-        {
-          Rank: 1,
-          Snippet: [
-            {
-              Type: 'image',
-              Image: {
-                ImageUrl: 'https://img.example.test/pic.jpg',
-                Alt: '示例图片描述',
-                Width: 800,
-                Height: 600,
-              },
-            },
-          ],
-        },
-      ],
-    },
-  });
-  const doubaoCleanable = doubao.extractCleanableContent(doubaoRaw);
-  assert.ok(doubaoCleanable);
-  assert.equal(doubaoCleanable.includes('DOUBAO_QUERY_MARKER'), false);
-  assert.equal(doubaoCleanable.includes('req-doubao-meta-999'), false);
-  assert.equal(doubaoCleanable.includes('TotalDocCount'), false);
-  assert.equal(doubaoCleanable.includes('ErrorCode'), false);
-  assert.deepEqual(JSON.parse(doubaoCleanable), [
-    {
-      image_url: 'https://img.example.test/pic.jpg',
-      alt: '示例图片描述',
-      width: 800,
-      height: 600,
-    },
-  ]);
-  assert.equal(doubao.extractCleanableContent('{"Result":{"Documents":[]}}'), null);
 });
 
 test('Refactor4: F2 embedded JSON error redaction (HTTP 400 & 200), F3 balanced-paren URLs (JSON & SSE)', async () => {

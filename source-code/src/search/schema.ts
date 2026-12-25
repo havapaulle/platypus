@@ -1,5 +1,7 @@
 import { CLI_COMMAND } from '../command.js';
 import { validDay } from './date.js';
+import type { PatchMergeOptions } from './patch.js';
+import { applyPatch } from './patch.js';
 import {
   type AnyWebProviderDescriptor,
   type CliArgument,
@@ -12,10 +14,10 @@ import {
 
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function validatePathSegments(path: string, provider: string): readonly string[] {
+function validatePathSegments(path: string): readonly string[] {
   const segments = path.split('.');
   if (!segments.length || segments.some((s) => !s || FORBIDDEN_SEGMENTS.has(s))) {
-    throw new PreflightError(`非法专属参数路径: --${provider}.${path}`);
+    throw new PreflightError(`非法专属参数路径: --${path}`);
   }
   return segments;
 }
@@ -84,7 +86,7 @@ function decodeScalar(spec: OptionSpec, raw: string | undefined, fullFlag: strin
   }
 }
 
-export function decodeScopedArgs<
+export function decodeExtensionArgs<
   Name extends string,
   E extends ProviderExtra<Name, JsonObject> = ProviderExtra<Name, JsonObject>,
 >(
@@ -92,21 +94,15 @@ export function decodeScopedArgs<
   specs: readonly OptionSpec[],
   protectedPaths: readonly string[],
   tokens: readonly CliArgument[],
-  scope: 'single' | 'named' | 'all',
 ): E {
   if (!tokens.length) return {} as E;
-  if (scope === 'all') {
-    throw new PreflightError(
-      `--provider all 不允许渠道专属参数: --${provider}.${tokens[0]?.path ?? ''}`,
-    );
-  }
   const specMap = new Map<string, OptionSpec>(specs.map((spec) => [spec.flag, spec]));
   const protectedSet = new Set(protectedPaths);
   const values = new Map<string, Json[]>();
 
   for (const token of tokens) {
-    validatePathSegments(token.path, provider);
-    const fullFlag = `--${provider}.${token.path}`;
+    validatePathSegments(token.path);
+    const fullFlag = `--${token.path}`;
     if (
       protectedSet.has(token.path) ||
       protectedPaths.some((p) => token.path.startsWith(`${p}.`) || p.startsWith(`${token.path}.`))
@@ -117,11 +113,6 @@ export function decodeScopedArgs<
     if (!spec) {
       throw new PreflightError(
         `未知专属参数: ${fullFlag}（可用 --provider ${provider} --help 查看）`,
-      );
-    }
-    if (!spec.scopes.includes(scope)) {
-      throw new PreflightError(
-        `${fullFlag} 仅允许在单一渠道模式 (--provider ${provider}) 使用，多渠道模式不支持`,
       );
     }
     const decoded = decodeScalar(spec, token.raw, fullFlag);
@@ -146,13 +137,13 @@ export function decodeScopedArgs<
     if (spec?.excludes) {
       for (const excluded of spec.excludes) {
         if (presentFlags.has(excluded)) {
-          throw new PreflightError(`--${provider}.${flag} 与 --${provider}.${excluded} 互斥`);
+          throw new PreflightError(`--${flag} 与 --${excluded} 互斥`);
         }
       }
     }
     for (const other of presentFlags) {
       if (other !== flag && other.startsWith(`${flag}.`)) {
-        throw new PreflightError(`--${provider}.${flag} 与 --${provider}.${other} 不能同时传入`);
+        throw new PreflightError(`--${flag} 与 --${other} 不能同时传入`);
       }
     }
   }
@@ -171,7 +162,14 @@ function deepCloneJson(value: Json): Json {
   if (Array.isArray(value)) return value.map(deepCloneJson);
   const out: Record<string, Json> = {};
   for (const [k, v] of Object.entries(value)) {
-    if (v !== undefined) out[k] = deepCloneJson(v);
+    if (v !== undefined) {
+      Object.defineProperty(out, k, {
+        value: deepCloneJson(v),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
   return out;
 }
@@ -180,21 +178,27 @@ function setLeafPath(target: Record<string, Json>, path: readonly string[], valu
   let current: Record<string, Json> = target;
   for (let i = 0; i < path.length - 1; i++) {
     const seg = path[i] as string;
-    const next = current[seg];
-    if (next === undefined) {
-      const created: Record<string, Json> = {};
-      current[seg] = created;
-      current = created;
-    } else if (next !== null && typeof next === 'object' && !Array.isArray(next)) {
+    const next = Object.hasOwn(current, seg) ? current[seg] : undefined;
+    if (next !== null && typeof next === 'object' && !Array.isArray(next)) {
       current = next as Record<string, Json>;
     } else {
       const created: Record<string, Json> = {};
-      current[seg] = created;
+      Object.defineProperty(current, seg, {
+        value: created,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
       current = created;
     }
   }
   const leaf = path[path.length - 1] as string;
-  current[leaf] = deepCloneJson(value);
+  Object.defineProperty(current, leaf, {
+    value: deepCloneJson(value),
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 function hasPath(obj: Record<string, Json>, path: readonly string[]): boolean {
@@ -232,6 +236,7 @@ export function mergeProviderParams<Name extends string>(
   defaults: JsonObject,
   generated: JsonObject,
   extra: ProviderExtra<NoInfer<Name>, JsonObject>,
+  patch?: PatchMergeOptions,
 ): JsonObject {
   const merged = deepCloneJson(defaults) as Record<string, Json>;
   // 将公共生成的字段合并入默认对象（叶子级合并，保证嵌套对象如 advanced_settings 完整）
@@ -260,9 +265,7 @@ export function mergeProviderParams<Name extends string>(
     if (!spec) continue;
     const dotPath = spec.path.join('.');
     if (isProtectedPath(dotPath, generatedPaths)) {
-      throw new PreflightError(
-        `--${provider}.${flag} 与公共交集生成的上游参数冲突，请只使用交集参数`,
-      );
+      throw new PreflightError(`--${flag} 与公共交集生成的上游参数冲突，请只使用交集参数`);
     }
     if (spec.excludes) {
       for (const excluded of spec.excludes) {
@@ -280,30 +283,102 @@ export function mergeProviderParams<Name extends string>(
     }
     setLeafPath(merged, spec.path, value);
   }
+
+  if (patch) return applyPatch(merged, generated as Record<string, Json>, patch);
   return merged;
+}
+
+/** 注册期校验：短名唯一、逐段合法、不占用保留名，且不与受保护路径重叠。 */
+export function validateProviderOptions(
+  provider: string,
+  specs: readonly OptionSpec[],
+  protectedPaths: readonly string[],
+  reservedFlags: ReadonlySet<string>,
+): void {
+  const seen = new Set<string>();
+  const seenPaths = new Set<string>();
+  for (const spec of specs) {
+    if (seen.has(spec.flag)) {
+      throw new Error(`渠道 ${provider} 重复定义选项: ${spec.flag}`);
+    }
+    seen.add(spec.flag);
+    if (!spec.flag || spec.flag.startsWith('.') || spec.flag.endsWith('.')) {
+      throw new Error(`渠道 ${provider} 选项名非法: ${spec.flag}`);
+    }
+    const segments = spec.path;
+    if (!segments.length || segments.some((s) => !s || FORBIDDEN_SEGMENTS.has(s))) {
+      throw new Error(`渠道 ${provider} 选项路径非法: ${spec.flag}`);
+    }
+    const dotPath = segments.join('.');
+    if (dotPath !== spec.flag) {
+      throw new Error(`渠道 ${provider} 选项名与路径不一致: ${spec.flag}`);
+    }
+    if (seenPaths.has(dotPath)) {
+      throw new Error(`渠道 ${provider} 选项路径冲突: ${dotPath}`);
+    }
+    seenPaths.add(dotPath);
+    const firstSegment = segments[0] as string;
+    if (reservedFlags.has(spec.flag) || reservedFlags.has(firstSegment)) {
+      throw new Error(`渠道 ${provider} 选项 ${spec.flag} 与保留名冲突`);
+    }
+    if (
+      protectedPaths.some(
+        (p) => p === dotPath || dotPath.startsWith(`${p}.`) || p.startsWith(`${dotPath}.`),
+      )
+    ) {
+      throw new Error(`渠道 ${provider} 选项 ${spec.flag} 与受保护路径冲突`);
+    }
+  }
 }
 
 export function formatProviderHelp(descriptor: AnyWebProviderDescriptor): string {
   const lines: string[] = [
     `渠道: ${descriptor.name} (${descriptor.summary})`,
-    `用法: ${CLI_COMMAND} --provider ${descriptor.name} --search <关键词> [--limit 5] [公共交集选项] [--${descriptor.name}.<字段> <值>]`,
+    `用法: ${CLI_COMMAND} --provider ${descriptor.name} --search <关键词> [--limit 5] [公共交集选项] [专属选项]`,
     `环境变量: ${descriptor.requiredConfig.join(', ')}`,
     `默认 RRF 系数: ${descriptor.web.capabilities.coefficient} | 传输: ${descriptor.web.capabilities.transport}`,
     '',
-    '专属选项（自动从 schema 生成）:',
+    '专属选项（单渠道专用，自动从 schema 生成）:',
   ];
   if (!descriptor.options.length) {
     lines.push('  (无专属选项)');
   } else {
     for (const spec of descriptor.options) {
-      const scopeTag = spec.scopes.includes('named') ? '[单家/多渠道]' : '[仅单家]';
-      const typeTag = spec.many ? `${spec.kind}[] (重复传参)` : spec.kind;
+      const repeatParts: string[] = [];
+      if (spec.many) {
+        repeatParts.push(
+          spec.maxItems !== undefined ? `重复传参，最多 ${spec.maxItems} 项` : '重复传参',
+        );
+      }
+      const typeTag = spec.many ? `${spec.kind}[] (${repeatParts.join(', ')})` : spec.kind;
       const choiceTag = spec.choices ? ` (${spec.choices.join('|')})` : '';
+      const rangeParts: string[] = [];
+      if (spec.min !== undefined && spec.max !== undefined) {
+        rangeParts.push(`范围:${spec.min}..${spec.max}`);
+      } else if (spec.min !== undefined) {
+        rangeParts.push(`>=${spec.min}`);
+      } else if (spec.max !== undefined) {
+        rangeParts.push(`<=${spec.max}`);
+      }
+      if (spec.maxLength !== undefined) rangeParts.push(`≤${spec.maxLength}字符`);
+      const rangeTag = rangeParts.length ? ` [${rangeParts.join(', ')}]` : '';
       const defTag = spec.defaultHint ? ` 默认:${spec.defaultHint}` : '';
+      const excludeTag = spec.excludes?.length
+        ? ` 互斥:${spec.excludes.map((e) => `--${e}`).join(', ')}`
+        : '';
+      const switchTag = spec.kind === 'bool' && spec.switch ? ' (可省值表示 true)' : '';
       lines.push(
-        `  --${descriptor.name}.${spec.flag} <${typeTag}${choiceTag}> ${scopeTag}${defTag} — ${spec.help}`,
+        `  --${spec.flag} <${typeTag}${choiceTag}>${rangeTag}${switchTag}${defTag}${excludeTag} — ${spec.help}`,
       );
     }
   }
+  lines.push(
+    '',
+    `受保护路径（由公共交集管理，禁止专属参数或补丁覆盖）: ${descriptor.protectedPaths.join(', ')}`,
+    '',
+    '逃生通道（仅单渠道，与上述专属选项互斥）:',
+    "  --extra-json '<对象>' | --extra-json-file <路径>",
+    '  仅用于上游已变、schema 尚未覆盖的字段；不可覆盖公共交集字段或传输/鉴权字段。',
+  );
   return lines.join('\n');
 }

@@ -13,7 +13,7 @@ params 表示所选能力的专用参数. required=false 仍可能在 descriptio
 
 ## 响应
 
-成功响应的 code 为 0, data.results 为结果数组, metadata 包含返回数量和搜索耗时. title 可为空字符串; snippet 和 content 不可用时可以省略. `format=markdown` 改变 `data.results[].content`, 外层仍为 JSON. v2 统一入口会将 `data.results` 归一化为统一 JSON v2 结构（`results[]` 含 `url`/`title`/`snippet`/`published_at`），不再输出原始未归一化 JSON；`params` 任意动态 JSON 字段在 v2 CLI 中未开放.
+成功响应的 code 为 0, data.results 为结果数组, metadata 包含返回数量和搜索耗时. title 可为空字符串; snippet 和 content 不可用时可以省略. `format=markdown` 改变 `data.results[].content`, 外层仍为 JSON. v2 统一入口会将 `data.results` 归一化为统一 JSON v2 结构（`results[]` 含 `url`/`title`/`snippet`/`published_at`），不再输出原始未归一化 JSON；`params` 未声明为专属 CLI 参数，仅在确有需要时通过单渠道受限补丁 `--extra-json` / `--extra-json-file` 传入（禁止覆盖公共交集或传输/鉴权字段）.
 
 公开路径包括 `data.results[].title`, `data.results[].url`, 可选的 snippet/content, `data.metadata.total_results` 和 `data.metadata.search_time_ms`. request_id 用于请求追踪.
 
@@ -23,6 +23,6 @@ HTTP 400 为请求或字段错误, 401 为鉴权无效, 402 为额度耗尽, 403
 
 HTTP 402 的 message 可能包含完整 username、password 和 api_key. 所有 HTTP 非成功响应均不读取正文, 只输出 HTTP 状态与 X-Request-ID. HTTP 200 业务错误、JSON 解析失败或响应读取失败同样不输出原始正文; request_id 可从已解析响应的同名字符串字段补齐. 不将错误正文写入日志或诊断文件, 不交给 AI, 不自动重试或使用生成的凭据.
 
-客户端要求显式配置 PLATYPUS_ANYSEARCH_API_KEY. 超时和取消信号沿用 provider 调度层, 默认 30 秒, 可由 `--provider-timeout` 覆盖. 正常响应才可进入全局 `--ai` 清洗, 使用独立的 OpenAI 配置.
+客户端要求显式配置 PLATYPUS_ANYSEARCH_API_KEY. 超时和取消信号沿用 provider 调度层, 默认 30 秒, 可由 `--provider-timeout` 覆盖. 正常响应才可进入全局 `--sanitized_by_ai` 清洗, 使用独立的 OpenAI 配置.
 
 本轮真实凭据测试通过通用搜索及 OpenAI 清洗. 通用请求验证 max_results=1, zone=intl, language=en 和 format=markdown, 并返回 Node.js 官方文档. 参数和鉴权 Header 格式另做本地检查, 未使用 Mock. 垂直能力未调用, 真实服务未触发 HTTP 402 等全部错误状态, 不将这些分支写成已经实际验证.

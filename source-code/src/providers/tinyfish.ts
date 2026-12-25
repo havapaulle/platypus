@@ -1,5 +1,5 @@
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import {
   type Json,
   type JsonObject,
@@ -15,14 +15,12 @@ const OPTIONS: readonly OptionSpec[] = [
     flag: 'language',
     path: ['language'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '语言代码（如 zh, en）',
   },
   {
     flag: 'location',
     path: ['location'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '地区代码（如 CN, US）',
   },
   {
@@ -31,7 +29,6 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'int',
     min: 0,
     max: 10,
-    scopes: ['single'],
     help: '页码 (0-10)',
   },
   {
@@ -39,7 +36,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['domain_type'],
     kind: 'enum',
     choices: ['news', 'research_paper'],
-    scopes: ['single'],
     help: '垂直类型（research_paper 不能与公共日期同用）',
   },
   {
@@ -47,14 +43,12 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['recency_minutes'],
     kind: 'int',
     min: 1,
-    scopes: ['single'],
     help: '最近分钟数（不能与公共日期同用）',
   },
   {
     flag: 'purpose',
     path: ['purpose'],
     kind: 'text',
-    scopes: ['single'],
     help: '检索目的说明',
   },
 ];
@@ -115,23 +109,17 @@ export const tinyfishDescriptor: WebProviderDescriptor<'tinyfish', TinyFishExtra
         responseKinds: ['results'],
         requestId: 'safe',
       },
-      decode(tokens, scope) {
-        return decodeScopedArgs<'tinyfish', TinyFishExtra>(
+      patchScalarOnly: true,
+      decode(tokens) {
+        return decodeExtensionArgs<'tinyfish', TinyFishExtra>(
           'tinyfish',
           OPTIONS,
           PROTECTED_PATHS,
           tokens,
-          scope,
         );
       },
-      plan(common, extra, coefficient) {
+      plan(common, extra, coefficient, patch) {
         const hasDates = Boolean(common.dates.lower || common.dates.upper);
-        if (hasDates && extra.recency_minutes !== undefined) {
-          throw new PreflightError('--tinyfish.recency_minutes 不能与公共日期参数同用');
-        }
-        if (hasDates && extra.domain_type === 'research_paper') {
-          throw new PreflightError('--tinyfish.domain_type research_paper 不支持公共日期参数');
-        }
         const time: Record<string, string> = {};
         if (common.dates.lower) time.after_date = common.dates.lower;
         if (common.dates.upper) time.before_date = common.dates.upper;
@@ -155,7 +143,14 @@ export const tinyfishDescriptor: WebProviderDescriptor<'tinyfish', TinyFishExtra
           {},
           generated,
           extra,
+          patch,
         ) as TinyFishParams;
+        if (hasDates && params.recency_minutes !== undefined) {
+          throw new PreflightError('--recency_minutes 不能与公共日期参数同用');
+        }
+        if (hasDates && params.domain_type === 'research_paper') {
+          throw new PreflightError('--domain_type research_paper 不支持公共日期参数');
+        }
         return {
           ready: true,
           plan: {

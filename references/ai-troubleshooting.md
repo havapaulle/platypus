@@ -3,10 +3,10 @@
 仅在搜索成功且结果存在非空 `snippet` 时进入 AI 清洗。全局选项置于命令前：
 
 ```bash
-node {skill_path}/scripts/platypus.js --env .env --ai --prompt "保留关键事实" --provider exa,tavily --search "Node.js 22" --limit 5
+node {skill_path}/scripts/platypus.js --env .env --sanitized_by_ai --prompt "保留关键事实" --provider exa,tavily --search "Node.js 22" --limit 5
 ```
 
-启用 `--ai` 需要配置 `PLATYPUS_AI_FORMAT=openai`、`PLATYPUS_AI_API_KEY`、`PLATYPUS_AI_MODEL`，可选 `PLATYPUS_AI_BASE_URL`、`PLATYPUS_AI_TIMEOUT`、`PLATYPUS_AI_STREAMBLE`。
+启用 `--sanitized_by_ai` 需要配置 `PLATYPUS_AI_FORMAT=openai`、`PLATYPUS_AI_API_KEY`、`PLATYPUS_AI_MODEL`，可选 `PLATYPUS_AI_BASE_URL`、`PLATYPUS_AI_TIMEOUT`、`PLATYPUS_AI_STREAMBLE`。
 
 ## 输出与错误日志（D6）
 
@@ -19,7 +19,7 @@ node {skill_path}/scripts/platypus.js --env .env --ai --prompt "保留关键事�
   <ISO时间戳> : ai-clean(<模型名>) : <脱敏后的上游原始错误内容>
   ```
   日志写入前会对 API Key、Bearer Token 及常见凭据前缀执行 `[REDACTED]` 脱敏，绝不写入真实密钥。
-- **特殊显式渠道（`zhihu`/`doubao`）**：失败时同样写入 `$TMPDIR/platypus/ai-errors-log-<uuid>.txt`，stderr 提示路径，stdout 回退原始响应。
+- **独立工具（知乎、豆包）**：已移出主程序并独立交付，不提供 AI 清洗。
 
 ## 常见错误排查
 

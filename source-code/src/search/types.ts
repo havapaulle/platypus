@@ -1,5 +1,6 @@
 import type { GetConfig } from '../config.js';
-import type { SPECIAL_DESCRIPTORS, WEB_DESCRIPTORS } from '../providers/registry.js';
+import type { WEB_DESCRIPTORS } from '../providers/registry.js';
+import type { PatchMergeOptions } from './patch.js';
 
 export type Day = string;
 
@@ -9,9 +10,7 @@ export type JsonObject = { readonly [field: string]: Json | undefined };
 
 export type WebId = (typeof WEB_DESCRIPTORS)[number]['name'];
 
-export type SpecialId = (typeof SPECIAL_DESCRIPTORS)[number]['name'];
-
-export type RegisteredId = WebId | SpecialId;
+export type RegisteredId = WebId;
 
 export type DateWindowVO = Readonly<{
   source: 'none' | 'bounds' | 'between';
@@ -30,7 +29,6 @@ export type Selection =
   | Readonly<{ mode: 'single'; names: readonly [WebId] }>
   | Readonly<{
       mode: 'fusion';
-      origin: 'all' | 'named';
       names: readonly WebId[];
       coefficients: ReadonlyMap<WebId, number>;
     }>;
@@ -49,7 +47,6 @@ export type CommonDTO = Readonly<{
 export type CliArgument = Readonly<{
   path: string;
   raw: string | undefined;
-  position: number;
 }>;
 
 export type AIRequestDTO = Readonly<{
@@ -58,16 +55,31 @@ export type AIRequestDTO = Readonly<{
   timeoutRaw?: string;
 }>;
 
-export type SearchRequestDTO = Readonly<{
-  selection: Selection;
+export type SingleSearchRequestDTO = Readonly<{
+  selection: Readonly<{ mode: 'single'; names: readonly [WebId] }>;
   common: CommonDTO;
-  scoped: ReadonlyMap<WebId, readonly CliArgument[]>;
+  extension?: readonly CliArgument[];
+  patch?: Readonly<{ source: 'inline' | 'file'; value: JsonObject }>;
   providerTimeoutMs: number;
   ai: AIRequestDTO;
 }>;
 
+export type FusionSearchRequestDTO = Readonly<{
+  selection: Readonly<{
+    mode: 'fusion';
+    names: readonly WebId[];
+    coefficients: ReadonlyMap<WebId, number>;
+  }>;
+  common: CommonDTO;
+  extension?: never;
+  patch?: never;
+  providerTimeoutMs: number;
+  ai: AIRequestDTO;
+}>;
+
+export type SearchRequestDTO = SingleSearchRequestDTO | FusionSearchRequestDTO;
+
 export type OptionKind = 'text' | 'int' | 'number' | 'bool' | 'enum' | 'day';
-export type OptionScope = 'single' | 'named';
 
 export interface OptionSpec {
   readonly flag: string;
@@ -82,7 +94,6 @@ export interface OptionSpec {
   readonly maxLength?: number;
   readonly pattern?: RegExp;
   readonly patternHint?: string;
-  readonly scopes: readonly OptionScope[];
   readonly excludes?: readonly string[];
   readonly help: string;
   readonly defaultHint?: string;
@@ -272,11 +283,18 @@ export interface WebAdapter<
   P extends JsonObject = JsonObject,
 > {
   readonly capabilities: Capabilities;
-  decode(tokens: readonly CliArgument[], scope: 'single' | 'named' | 'all'): E;
-  plan(common: CommonDTO, extra: E, coefficient: number): PlanResult<Name, P>;
+  decode(tokens: readonly CliArgument[]): E;
+  plan(
+    common: CommonDTO,
+    extra: E,
+    coefficient: number,
+    patch?: PatchMergeOptions,
+  ): PlanResult<Name, P>;
   buildRequest(plan: ProviderPlan<Name, P>, ctx: TransportContext): [string, RequestInit];
   extractRows(raw: RawResponseVO, plan: ProviderPlan<Name, P>): readonly unknown[];
   mapHit(row: Readonly<Record<string, unknown>>, maxChars: number): HitFields;
+  /** GET 渠道仅接受可确定编码的补丁叶子值。 */
+  readonly patchScalarOnly?: boolean;
 }
 
 export interface WebProviderDescriptor<
@@ -295,28 +313,11 @@ export interface WebProviderDescriptor<
   readonly web: WebAdapter<Name, E, P>;
 }
 
-export interface SpecialProviderResponse {
-  readonly rawResponse: string;
-  readonly query: string;
-}
-
-export interface SpecialProviderDescriptor<Name extends string = SpecialId> {
-  readonly name: Name;
-  readonly kind: 'special';
-  readonly listOrder: number;
-  readonly requiredConfig: readonly string[];
-  readonly help: string;
-  run(args: string[], getConfig: GetConfig, signal: AbortSignal): Promise<SpecialProviderResponse>;
-  extractCleanableContent(rawResponse: string): string | null;
-}
-
 export type AnyWebProviderDescriptor = (typeof WEB_DESCRIPTORS)[number];
 
 export type WebDescriptorById = {
   readonly [D in AnyWebProviderDescriptor as D['name']]: D;
 };
-
-export type AnyProviderDescriptor = AnyWebProviderDescriptor | SpecialProviderDescriptor<SpecialId>;
 
 export interface ReadySearch {
   readonly provider: WebId;

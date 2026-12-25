@@ -1,5 +1,5 @@
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import {
   type Json,
   type JsonObject,
@@ -16,7 +16,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['mode'],
     kind: 'enum',
     choices: ['pro', 'realtime'],
-    scopes: ['single'],
     help: '搜索模式',
     defaultHint: 'pro',
   },
@@ -25,35 +24,30 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['safety_mode'],
     kind: 'enum',
     choices: ['off', 'moderate', 'strict'],
-    scopes: ['single', 'named'],
-    help: '安全过滤级别',
+    help: '安全过滤级别（moderate/strict 不能与 --disable_cards true 同用）',
   },
   {
     flag: 'disable_cards',
     path: ['disable_cards'],
     kind: 'bool',
-    scopes: ['single', 'named'],
-    help: '是否禁用卡片结果',
+    help: '是否禁用卡片结果（为 true 时不能与 --safety_mode moderate/strict 同用）',
   },
   {
     flag: 'acquired_after',
     path: ['acquired_after'],
     kind: 'text',
-    scopes: ['single'],
     help: '抓取起始时间',
   },
   {
     flag: 'acquired_before',
     path: ['acquired_before'],
     kind: 'text',
-    scopes: ['single'],
     help: '抓取截止时间',
   },
   {
     flag: 'query_time',
     path: ['query_time'],
     kind: 'text',
-    scopes: ['single'],
     help: '查询基准时间（支持 Unix 秒字符串）',
   },
   {
@@ -61,7 +55,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['session_id'],
     kind: 'text',
     maxLength: 128,
-    scopes: ['single'],
     help: '会话标识',
   },
   {
@@ -69,7 +62,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['objective'],
     kind: 'text',
     maxLength: 5000,
-    scopes: ['single'],
     help: '检索目标说明',
   },
 ];
@@ -138,26 +130,15 @@ export const keenableDescriptor: WebProviderDescriptor<'keenable', KeenableExtra
         responseKinds: ['results'],
         requestId: 'safe',
       },
-      decode(tokens, scope) {
-        const extra = decodeScopedArgs<'keenable', KeenableExtra>(
+      decode(tokens) {
+        return decodeExtensionArgs<'keenable', KeenableExtra>(
           'keenable',
           OPTIONS,
           PROTECTED_PATHS,
           tokens,
-          scope,
         );
-        if (
-          extra.safety_mode !== undefined &&
-          extra.safety_mode !== 'off' &&
-          extra.disable_cards === true
-        ) {
-          throw new PreflightError(
-            '--keenable.safety_mode moderate/strict 不能与 --keenable.disable_cards true 同用',
-          );
-        }
-        return extra;
       },
-      plan(common, extra, coefficient) {
+      plan(common, extra, coefficient, patch) {
         const count = computeCandidateCount(common, false);
         const time: Record<string, string> = {};
         if (common.dates.lower) time.published_after = common.dates.lower;
@@ -182,7 +163,17 @@ export const keenableDescriptor: WebProviderDescriptor<'keenable', KeenableExtra
           defaults,
           generated,
           extra,
+          patch,
         ) as KeenableParams;
+        if (
+          params.safety_mode !== undefined &&
+          params.safety_mode !== 'off' &&
+          params.disable_cards === true
+        ) {
+          throw new PreflightError(
+            '--safety_mode moderate/strict 不能与 --disable_cards true 同用',
+          );
+        }
         return {
           ready: true,
           plan: {

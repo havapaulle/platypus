@@ -4,7 +4,7 @@ import {
   matchesDomain,
   truncateSnippet,
 } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import type {
   Json,
   JsonObject,
@@ -21,14 +21,12 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'text',
     many: true,
     maxItems: 8,
-    scopes: ['single', 'named'],
     help: '语言代码过滤（最多 8 项，重复传参）',
   },
   {
     flag: 'location',
     path: ['location'],
     kind: 'text',
-    scopes: ['single', 'named'],
     help: '地区代码（如 CN, US）',
   },
   {
@@ -36,15 +34,14 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['categories'],
     kind: 'enum',
     many: true,
+    maxItems: 7,
     choices: ['news', 'finance', 'legal', 'publications', 'companies', 'people', 'maps'],
-    scopes: ['single', 'named'],
-    help: '内容分类（重复传参）',
+    help: '内容分类（最多 7 项，重复传参）',
   },
   {
     flag: 'include_text',
     path: ['include_text'],
     kind: 'bool',
-    scopes: ['single'],
     help: '是否抓取全文（默认 false）',
     defaultHint: 'false',
   },
@@ -105,16 +102,15 @@ export const epochalDescriptor: WebProviderDescriptor<'epochal', EpochalExtra, E
       responseKinds: ['results'],
       requestId: 'safe',
     },
-    decode(tokens, scope) {
-      return decodeScopedArgs<'epochal', EpochalExtra>(
+    decode(tokens) {
+      return decodeExtensionArgs<'epochal', EpochalExtra>(
         'epochal',
         OPTIONS,
         PROTECTED_PATHS,
         tokens,
-        scope,
       );
     },
-    plan(common, extra, coefficient) {
+    plan(common, extra, coefficient, patch) {
       const count = computeCandidateCount(common, false);
       const time: Record<string, string> = {};
       if (common.dates.lower) time.published_after = `${common.dates.lower}T00:00:00Z`;
@@ -151,6 +147,7 @@ export const epochalDescriptor: WebProviderDescriptor<'epochal', EpochalExtra, E
         defaults,
         generated,
         extra,
+        patch,
       ) as EpochalParams;
       return {
         ready: true,

@@ -13,7 +13,7 @@ CLI 只从两个位置取配置，顺序固定：
 
 ## RRF 融合系数
 
-优先级模式与 `PLATYPUS_PRIORITY` 已彻底移除（遗留配置完全忽略）。多渠道融合模式下可通过 `PLATYPUS_RRF_COEFFICIENTS` 局部覆盖 RRF 系数：
+优先级模式与 `PLATYPUS_PRIORITY` 已彻底移除（遗留配置完全忽略）。`PLATYPUS_RRF_COEFFICIENTS` 空串或空白按默认系数处理。多渠道融合模式下可通过 `PLATYPUS_RRF_COEFFICIENTS` 局部覆盖 RRF 系数：
 
 ```dotenv
 PLATYPUS_RRF_COEFFICIENTS='{"exa":1.5,"tavily":1.2}'
@@ -22,7 +22,7 @@ PLATYPUS_RRF_COEFFICIENTS='{"exa":1.5,"tavily":1.2}'
 - 仅在多渠道（`fusion`）模式下读取并校验。空串或空白使用默认系数：主力档（`exa`/`keenable`/`perplexity`/`epochal`/`parallel`）为 **1.5**，兜底档 `brave`/`tavily` 为 **1.0**、`you` 为 **0.8**，低权/备选档 `anysearch`/`tinyfish`/`linkup` 为 **0.5**。
 - 键必须是 11 家统一网页渠道的小写名称之一，值为正有限数；非法配置在请求前预检报错。
 
-## 搜索提供商变量（13 家：11 网页 + 2 特殊）
+## 搜索提供商变量（11 家网页渠道）
 
 `list` 仅检查必需变量是否非空，不检测上游连通性。
 
@@ -30,7 +30,6 @@ PLATYPUS_RRF_COEFFICIENTS='{"exa":1.5,"tavily":1.2}'
 | --- | --- | --- | --- | --- |
 | `anysearch` | 网页 (0.5) | `PLATYPUS_ANYSEARCH_API_KEY` | 无 | `POST https://api.anysearch.com/v1/search` |
 | `brave` | 网页 (1.0) | `PLATYPUS_BRAVE_API_KEY` | `PLATYPUS_BRAVE_BASE_URL` | `GET {base}/res/v1/web/search` |
-| `doubao` | 特殊显式 | `PLATYPUS_DOUBAO_API_KEY` | 无 | `POST https://open.feedcoopapi.com/search_api/global_search` |
 | `epochal` | 网页 (1.5) | `PLATYPUS_EPOCHAL_API_KEY` | 无 | `POST https://api.epochal.com/v1/search` |
 | `exa` | 网页 (1.5) | `PLATYPUS_EXA_API_KEY` | `PLATYPUS_EXA_BASE_URL` | `POST {base}/search` |
 | `keenable` | 网页 (1.5) | `PLATYPUS_KEENABLE_API_KEY` | 无 | `POST https://api.keenable.ai/v1/search` |
@@ -40,15 +39,13 @@ PLATYPUS_RRF_COEFFICIENTS='{"exa":1.5,"tavily":1.2}'
 | `tavily` | 网页 (1.0) | `PLATYPUS_TAVILY_API_KEY` | `PLATYPUS_TAVILY_BASE_URL` | `POST {base}/search` |
 | `tinyfish` | 网页 (0.5) | `PLATYPUS_TINYFISH_API_KEY` | 无 | `GET https://api.search.tinyfish.ai/` |
 | `you` | 网页 (0.8) | `PLATYPUS_YOU_API_KEY` | 无 | `POST https://ydc-index.io/v1/search` |
-| `zhihu` | 特殊显式 | `PLATYPUS_ZHIHU_API_KEY` | 无 | `POST https://developer.zhihu.com/v1/chat/completions` |
 
 - `exa`、`tavily` 的可选 BASE_URL 写服务根地址，自动追加 `/search`；`brave` 追加 `/res/v1/web/search`。
-- 知乎模型优先级：CLI `--model` > 非空 `PLATYPUS_ZHIHU_MODEL` > `zhida-fast-1p5`。
 - 统一网页搜索每家至多请求一次（不重试），非 200 响应体直接丢弃不读取，错误摘要严格脱敏。`--provider-timeout <秒>` 默认 30 秒。
 
 ## AI 清洗变量
 
-仅启用 `--ai` 才读取并校验这些变量。只支持 OpenAI 兼容 Chat Completions 接口。
+仅启用 `--sanitized_by_ai` 才读取并校验这些变量。只支持 OpenAI 兼容 Chat Completions 接口。
 
 | 变量 | 必需 | 作用与默认值 |
 | --- | --- | --- |
@@ -58,3 +55,7 @@ PLATYPUS_RRF_COEFFICIENTS='{"exa":1.5,"tavily":1.2}'
 | `PLATYPUS_AI_BASE_URL` | 否 | 默认 `https://api.openai.com/v1`；自定义地址将最后一段路径替换为 `v1` 后追加 `/chat/completions` |
 | `PLATYPUS_AI_TIMEOUT` | 否 | AI 清洗整体超时秒数，默认 `120`，正整数 |
 | `PLATYPUS_AI_STREAMBLE` | 否 | 保留此拼写；仅字符串 `true` 启用 SSE 流式聚合 |
+
+## 移出主程序的渠道
+
+知乎、豆包已从 Platypus 主程序拆出并独立交付，不在主程序 `list`、`--provider`、`all` 或 `--env` 配置范围内；其独立客户端自行读取各自进程环境变量，详见独立工具目录文档。

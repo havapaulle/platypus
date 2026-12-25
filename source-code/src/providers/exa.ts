@@ -1,5 +1,5 @@
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import type {
   Json,
   JsonObject,
@@ -21,7 +21,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['type'],
     kind: 'enum',
     choices: ['auto', 'neural', 'keyword', 'fast', 'deep'],
-    scopes: ['single'],
     help: '搜索模式（deep 费用较高，仅单家可用）',
     defaultHint: 'auto',
   },
@@ -41,7 +40,6 @@ const OPTIONS: readonly OptionSpec[] = [
       'financial report',
       'people',
     ],
-    scopes: ['single', 'named'],
     help: '内容分类过滤',
   },
   {
@@ -50,14 +48,12 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'text',
     pattern: /^[A-Za-z]{2}$/u,
     patternHint: '必须为 2 位国家代码（如 US, CN）',
-    scopes: ['single', 'named'],
     help: '用户所在国家代码（如 US, CN）',
   },
   {
     flag: 'contents.highlights',
     path: ['contents', 'highlights'],
     kind: 'bool',
-    scopes: ['single'],
     help: '是否返回高亮片段',
     defaultHint: 'true',
   },
@@ -65,21 +61,18 @@ const OPTIONS: readonly OptionSpec[] = [
     flag: 'contents.text',
     path: ['contents', 'text'],
     kind: 'bool',
-    scopes: ['single'],
     help: '是否返回正文文本（可能增加费用）',
   },
   {
     flag: 'contents.summary',
     path: ['contents', 'summary'],
     kind: 'bool',
-    scopes: ['single'],
     help: '是否返回摘要（可能增加费用）',
   },
   {
     flag: 'useAutoprompt',
     path: ['useAutoprompt'],
     kind: 'bool',
-    scopes: ['single', 'named'],
     help: '是否启用自动查询改写',
   },
   {
@@ -87,7 +80,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['livecrawl'],
     kind: 'enum',
     choices: ['never', 'fallback', 'always', 'auto'],
-    scopes: ['single'],
     help: '实时抓取策略',
   },
 ];
@@ -150,10 +142,10 @@ export const exaDescriptor: WebProviderDescriptor<'exa', ExaExtra, ExaParams> = 
       responseKinds: ['results'],
       requestId: 'safe',
     },
-    decode(tokens, scope) {
-      return decodeScopedArgs<'exa', ExaExtra>('exa', OPTIONS, PROTECTED_PATHS, tokens, scope);
+    decode(tokens) {
+      return decodeExtensionArgs<'exa', ExaExtra>('exa', OPTIONS, PROTECTED_PATHS, tokens);
     },
-    plan(common, extra, coefficient) {
+    plan(common, extra, coefficient, patch) {
       const count = computeCandidateCount(common, false);
       const time: Record<string, string> = {};
       if (common.dates.lower) time.startPublishedDate = `${common.dates.lower}T00:00:00.000Z`;
@@ -171,7 +163,14 @@ export const exaDescriptor: WebProviderDescriptor<'exa', ExaExtra, ExaParams> = 
       };
       if (domains.length === 1) generated.includeDomains = [...domains];
 
-      const params = mergeProviderParams('exa', OPTIONS, defaults, generated, extra) as ExaParams;
+      const params = mergeProviderParams(
+        'exa',
+        OPTIONS,
+        defaults,
+        generated,
+        extra,
+        patch,
+      ) as ExaParams;
       return {
         ready: true,
         plan: {

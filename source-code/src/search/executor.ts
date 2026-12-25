@@ -235,14 +235,20 @@ export type PlannedEntry =
 function prepareProvider<Name extends WebId, E, P extends JsonObject>(
   descriptor: WebProviderDescriptor<Name, E, P>,
   req: SearchRequestDTO,
-  scope: 'single' | 'named' | 'all',
   getConfig: GetConfig,
   secrets: readonly string[],
 ): PlannedEntry {
   const name = descriptor.name;
-  const tokens = req.scoped.get(name) ?? [];
+  const tokens = req.extension ?? [];
   // 1. 显式专属参数解码：输入错误始终中止全批
-  const extra = descriptor.web.decode(tokens, scope);
+  const extra = descriptor.web.decode(tokens);
+  const patch = req.patch
+    ? {
+        patch: req.patch.value,
+        protectedPaths: descriptor.protectedPaths,
+        scalarOnly: descriptor.web.patchScalarOnly === true,
+      }
+    : undefined;
 
   const coefficient =
     req.selection.mode === 'fusion' ? (req.selection.coefficients.get(name) ?? 1) : 1;
@@ -256,7 +262,7 @@ function prepareProvider<Name extends WebId, E, P extends JsonObject>(
   }
 
   // 2. 纯规划：单家模式下任何规划/范围错误先于缺配置抛 PreflightError
-  const planResult = descriptor.web.plan(req.common, extra, coefficient);
+  const planResult = descriptor.web.plan(req.common, extra, coefficient, patch);
   if (!planResult.ready) {
     if (planResult.issue.kind === 'input' || req.selection.mode === 'single') {
       throw new PreflightError(planResult.issue.reason);
@@ -299,33 +305,32 @@ function prepareProvider<Name extends WebId, E, P extends JsonObject>(
 function prepareForWebId(
   name: WebId,
   req: SearchRequestDTO,
-  scope: 'single' | 'named' | 'all',
   getConfig: GetConfig,
   secrets: readonly string[],
 ): PlannedEntry {
   switch (name) {
     case 'exa':
-      return prepareProvider(getWebProvider('exa'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('exa'), req, getConfig, secrets);
     case 'keenable':
-      return prepareProvider(getWebProvider('keenable'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('keenable'), req, getConfig, secrets);
     case 'perplexity':
-      return prepareProvider(getWebProvider('perplexity'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('perplexity'), req, getConfig, secrets);
     case 'epochal':
-      return prepareProvider(getWebProvider('epochal'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('epochal'), req, getConfig, secrets);
     case 'parallel':
-      return prepareProvider(getWebProvider('parallel'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('parallel'), req, getConfig, secrets);
     case 'brave':
-      return prepareProvider(getWebProvider('brave'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('brave'), req, getConfig, secrets);
     case 'tavily':
-      return prepareProvider(getWebProvider('tavily'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('tavily'), req, getConfig, secrets);
     case 'anysearch':
-      return prepareProvider(getWebProvider('anysearch'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('anysearch'), req, getConfig, secrets);
     case 'you':
-      return prepareProvider(getWebProvider('you'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('you'), req, getConfig, secrets);
     case 'tinyfish':
-      return prepareProvider(getWebProvider('tinyfish'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('tinyfish'), req, getConfig, secrets);
     case 'linkup':
-      return prepareProvider(getWebProvider('linkup'), req, scope, getConfig, secrets);
+      return prepareProvider(getWebProvider('linkup'), req, getConfig, secrets);
     default: {
       const exhaustive: never = name;
       throw new Error(`未知网页渠道: ${String(exhaustive)}`);
@@ -334,13 +339,11 @@ function prepareForWebId(
 }
 
 export function prepareBatch(req: SearchRequestDTO, getConfig: GetConfig): readonly PlannedEntry[] {
-  const scope: 'single' | 'named' | 'all' =
-    req.selection.mode === 'single' ? 'single' : req.selection.origin;
   const secrets = collectConfiguredSecrets(getConfig);
   const entries: PlannedEntry[] = [];
 
   for (const name of req.selection.names) {
-    entries.push(prepareForWebId(name, req, scope, getConfig, secrets));
+    entries.push(prepareForWebId(name, req, getConfig, secrets));
   }
 
   return entries;

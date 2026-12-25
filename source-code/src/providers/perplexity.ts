@@ -1,6 +1,6 @@
 import { mdy, shiftDay, validDay } from '../search/date.js';
 import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
-import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import { decodeExtensionArgs, mergeProviderParams } from '../search/schema.js';
 import {
   type Json,
   type JsonObject,
@@ -17,7 +17,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['search_type'],
     kind: 'enum',
     choices: ['web', 'fast', 'people'],
-    scopes: ['single'],
     help: '搜索类型',
     defaultHint: 'web',
   },
@@ -27,7 +26,6 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'text',
     pattern: /^[A-Za-z]{2}$/u,
     patternHint: '必须为 2 位 ISO 3166-1 国家代码',
-    scopes: ['single', 'named'],
     help: '国家/地区代码（如 US, CN）',
   },
   {
@@ -38,7 +36,6 @@ const OPTIONS: readonly OptionSpec[] = [
     maxItems: 20,
     pattern: /^[A-Za-z]{2}$/u,
     patternHint: '每项必须为 2 位 ISO 639-1 语言代码',
-    scopes: ['single', 'named'],
     help: '语言代码过滤（可重复传入）',
   },
   {
@@ -46,7 +43,6 @@ const OPTIONS: readonly OptionSpec[] = [
     path: ['search_recency_filter'],
     kind: 'enum',
     choices: ['hour', 'day', 'week', 'month', 'year'],
-    scopes: ['single'],
     help: '相对时间窗口（不能与公共日期参数混用）',
   },
   {
@@ -55,7 +51,6 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'text',
     pattern: /^\d{2}\/\d{2}\/\d{4}$/u,
     patternHint: '必须为 MM/DD/YYYY 格式',
-    scopes: ['single'],
     help: '最后更新起始日期 (MM/DD/YYYY)',
   },
   {
@@ -64,7 +59,6 @@ const OPTIONS: readonly OptionSpec[] = [
     kind: 'text',
     pattern: /^\d{2}\/\d{2}\/\d{4}$/u,
     patternHint: '必须为 MM/DD/YYYY 格式',
-    scopes: ['single'],
     help: '最后更新截止日期 (MM/DD/YYYY)',
   },
 ];
@@ -81,7 +75,7 @@ function validateMdyDate(flag: string, value: Json | undefined): void {
   if (typeof value !== 'string') return;
   const [mm, dd, yyyy] = value.split('/');
   if (!mm || !dd || !yyyy || !validDay(`${yyyy}-${mm}-${dd}`)) {
-    throw new PreflightError(`--perplexity.${flag} 不是有效的日历日期 (MM/DD/YYYY): ${value}`);
+    throw new PreflightError(`--${flag} 不是有效的日历日期 (MM/DD/YYYY): ${value}`);
   }
 }
 
@@ -136,22 +130,18 @@ export const perplexityDescriptor: WebProviderDescriptor<
       responseKinds: ['results'],
       requestId: 'safe',
     },
-    decode(tokens, scope) {
-      const extra = decodeScopedArgs<'perplexity', PerplexityExtra>(
+    decode(tokens) {
+      const extra = decodeExtensionArgs<'perplexity', PerplexityExtra>(
         'perplexity',
         OPTIONS,
         PROTECTED_PATHS,
         tokens,
-        scope,
       );
       validateMdyDate('last_updated_after_filter', extra.last_updated_after_filter);
       validateMdyDate('last_updated_before_filter', extra.last_updated_before_filter);
       return extra;
     },
-    plan(common, extra, coefficient) {
-      if (extra.search_recency_filter !== undefined && (common.dates.lower || common.dates.upper)) {
-        throw new PreflightError('--perplexity.search_recency_filter 不能与公共日期参数同时使用');
-      }
+    plan(common, extra, coefficient, patch) {
       const time: Record<string, string> = {};
       if (common.dates.lower) {
         time.search_after_date_filter = mdy(common.dates.lower);
@@ -187,7 +177,14 @@ export const perplexityDescriptor: WebProviderDescriptor<
         defaults,
         generated,
         extra,
+        patch,
       ) as PerplexityParams;
+      if (
+        params.search_recency_filter !== undefined &&
+        (common.dates.lower || common.dates.upper)
+      ) {
+        throw new PreflightError('--search_recency_filter 不能与公共日期参数同时使用');
+      }
       return {
         ready: true,
         plan: {
