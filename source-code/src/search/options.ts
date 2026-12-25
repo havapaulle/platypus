@@ -5,13 +5,46 @@ import { parseOptions } from '../providers/arguments.js';
 
 export const candidates = [
   'exa',
-  'tavily',
   'keenable',
   'perplexity',
-  'anysearch',
+  'epochal',
+  'parallel',
   'brave',
+  'tavily',
+  'anysearch',
+  'you',
+  'tinyfish',
+  'linkup',
 ] as const;
 export type Provider = (typeof candidates)[number];
+
+export const DEFAULT_PRIORITY_WEIGHTS: Record<Provider, number> = {
+  exa: 2,
+  keenable: 2,
+  perplexity: 2,
+  epochal: 2,
+  parallel: 2,
+  brave: 1,
+  tavily: 1,
+  anysearch: 1,
+  you: 1,
+  tinyfish: 1,
+  linkup: 1,
+};
+
+export const DEFAULT_RRF_COEFFICIENTS: Record<Provider, number> = {
+  exa: 1.5,
+  keenable: 1.5,
+  perplexity: 1.5,
+  epochal: 1.5,
+  parallel: 1.5,
+  brave: 1.0,
+  tavily: 1.0,
+  you: 0.8,
+  anysearch: 0.5,
+  tinyfish: 0.5,
+  linkup: 0.5,
+};
 
 function provider(value: string): Provider {
   if (candidates.includes(value as Provider)) return value as Provider;
@@ -21,7 +54,7 @@ function provider(value: string): Provider {
 function weights(config: GetConfig, name: string) {
   const raw = config(name);
   const values = new Map<Provider, number>();
-  if (raw === undefined || (name === 'PLATYPUS_PRIORITY' && !raw.trim())) return values;
+  if (raw === undefined || !raw.trim()) return values;
   try {
     const entries: unknown = JSON.parse(raw);
     if (!entries || typeof entries !== 'object' || Array.isArray(entries)) throw new Error();
@@ -39,7 +72,11 @@ function selection(value: unknown, config: GetConfig) {
   if (value === undefined) {
     const priority = weights(config, 'PLATYPUS_PRIORITY');
     const names = candidates
-      .map((name) => ({ name, weight: priority.get(name) ?? 1, tie: Math.random() }))
+      .map((name) => ({
+        name,
+        weight: priority.get(name) ?? DEFAULT_PRIORITY_WEIGHTS[name],
+        tie: Math.random(),
+      }))
       .sort((a, b) => b.weight - a.weight || a.tie - b.tie)
       .map(({ name }) => name);
     return { mode: 'priority', names };
@@ -187,10 +224,13 @@ export function parseSearch(
     snippet: positive(snippet_max_chars, 'snippet_max_chars'),
     perHost: max_per_host === undefined ? undefined : positive(max_per_host, 'max_per_host'),
     dates: { start, end, lower, upper, today },
-    coefficients:
-      mode === 'fusion'
-        ? weights(config, 'PLATYPUS_RRF_COEFFICIENTS')
-        : new Map<Provider, number>(),
+    coefficients: (() => {
+      const map = new Map<Provider, number>();
+      if (mode !== 'fusion') return map;
+      for (const name of candidates) map.set(name, DEFAULT_RRF_COEFFICIENTS[name]);
+      for (const [key, val] of weights(config, 'PLATYPUS_RRF_COEFFICIENTS')) map.set(key, val);
+      return map;
+    })(),
   };
 }
 export type Search = ReturnType<typeof parseSearch>;

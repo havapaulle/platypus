@@ -33,10 +33,11 @@
 - [ ] perplexity 默认偏慢（2.30s），考虑默认透传 fast（1.20s，Top-3 质量基本无损）——改前确认
 
 ## 新渠道接入（等调研齐了再定）
-- [ ] **Parallel**：质量第一梯队，决定接入；仅显式单渠道 + 点名融合，锁 fast 档控费，不进默认 all/优先级；先拆「可点名」与「默认会请求」名单防意外扣费
+- [ ] **Parallel**：质量第一梯队，决定接入；进 all 融合（all=全部渠道只排除 zhihu/doubao），锁 fast 档控费，优先级权重 2
 - [ ] **You.com**：质量有条件接入——全场最快（0.7–0.8s）、日期覆盖最高（85%）、新闻强、长摘录；权威度第二梯队，定位高速/新闻/日期区间兜底（替代 tavily 位置），排第一档之后；接入须 POST+highlights、中文显式传 ZH-HANS；赠金额度有时效，先显式单渠道
-- [ ] Linkup / Firecrawl：质量不达标，不接入（linkup 被 SEO 农场污染、中文极差；firecrawl 慢、召回残缺、日期 0%）
-- [ ] TinyFish / LangSearch / Bright Data：质量不达标，不接入（key 已存 .env 备用）
+- [ ] **TinyFish / Linkup**：Zen 2026-12-25 改定为备选接入（接近 70 分、额度尚可），权重 1、RRF 系数低、文档标注备选
+- [ ] Firecrawl：质量不达标，不接入（慢、召回残缺、日期 0%）
+- [ ] LangSearch / Bright Data：质量不达标，不接入（key 已存 .env 备用）
 - [ ] **Epochal**：质量第一梯队甚至领跑（AA 85.4 榜首，中文政策 9/10 官网、双边界时间+7 类垂直筛选），决定接入主力档；接入前派 OpenHands 查可行性（额度/超额/字段映射）
 - [ ] Valyu：质量不达标，不接入
 - [ ] jina：beta 关闭中，拿到有效 key 实测后再恢复；ollama：标记未来移除

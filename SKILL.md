@@ -24,14 +24,30 @@ CLI 不自动读取 `.env`. 只有显式传入 `--env <文件>` 才读取该文�
 
 原生方式使用 `node {skill_path}/scripts/platypus.js search <provider> --query "关键词"`:
 
-- `brave`: 低延时的通用网页检索，适合快速发现网页和近期内容线索，但返回结果质量较低，易出现来源重复集中，主要作为其他渠道不可用时的兜底；支持时间与语言参数，会返回来源URL。
-- `exa`: 适合搜索论文、新闻、生活技巧与博客，返回结果较多元, 也适合核验其他搜索结果；支持发布日期筛选, 不支持语言筛选，会返回来源URL。
-- `perplexity` : 适合搜索技术文档和论文，新闻和博客搜索能力较差； 支持日期和域名筛选，支持语言筛选。
-- `tavily`: 返回内容为结构化结果, 适合新闻, 一般事实与初步资料收集，质量较低，适合作为exa的fallback渠道；支持时间范围或日期筛选, 不支持搜索语言筛选，会返回来源URL。
-- `zhihu`: 通过知乎大语言模型返回结论，内容主要来自知乎平台，适合中国生活技巧、中国新闻的快速解释、观点和方案梳理，通常不返回来源链接，不宜单独用于官方文档、论文和新闻核验；不支持时间与语言筛选参数.
-- `anysearch`: 通用与垂直搜索网关，自动路由并融合结果，英文搜索能力较强，适合发现英文网页、英文官方资料文档、英文技术文档，当搜索英文资料时优先使用；
-- `keenable` : 超低延迟通用网页搜索，返回已提取正文片段，适合需要可引用上下文的中英文资料、新闻和论文线索，博客与生活经验类资料搜索能力差；支持域名筛选与日期筛选，会返回来源URL。
-- `doubao` : 仅有文字搜索图片功能，当需要通过文字搜索相关图片时使用，其他情况不使用；支持域名筛选与日期筛选，返回来源URL。
+**第一梯队（主力，默认优先级权重 2，RRF 系数 1.5）**
+
+- `exa`: 通用主力，技术文档、报错排错、论文与长尾检索首选；默认 `type=auto` + Markdown `highlights`，支持发布日期与单域筛选，不支持语言筛选。
+- `keenable`: 通用主力，标准原文、精确数字与可引用上下文强；默认 `mode=pro`，支持域名包含/排除与双边日期筛选。
+- `perplexity`: 通用主力，中英文政策、新闻与权威核验强；默认 `search_type=web`，支持日期、域名与语言/国家筛选。
+- `epochal`: 第一梯队主力，一手权威来源、中文政策与双边日期/7 类垂直筛选表现突出；默认 `include_text=false` 输出 Markdown 摘录。额度与超额计费规则未知，请关注控制台用量。
+- `parallel`: 主力级渠道，中英文质量均处第一梯队；默认锁定 `fast` 档控费，原生仅支持发布日期下界（上界由本地筛选）。绑卡账户超额按量扣费，请注意用量控制。
+
+**兜底与降级档（默认优先级权重 1）**
+
+- `brave`（RRF 系数 1.0）: 低延迟通用网页与英文新闻线索，日期覆盖高但摘要偏短；统一模式将 `--include_domains` 下推为 `site:` 查询。
+- `tavily`（RRF 系数 1.0）: 结构化摘要兜底，默认 `search_depth=basic`，支持日期与域名筛选，不支持语言筛选。
+- `you`（RRF 系数 0.8）: 低延迟兜底，新闻与双边日期区间强；统一模式默认 `POST` + `highlights`，中文查询自动传 `language=ZH-HANS`。赠金额度为限时一次性额度，请注意到期日。
+- `anysearch`（RRF 系数 0.5）: 通用与垂直搜索网关，保留作为低权重补充链接源，默认 `format=markdown`，日期筛选在本地执行。
+
+**备选渠道（默认优先级权重 1，RRF 系数 0.5）**
+
+- `tinyfish`: **备选**：质量约 70 分档、额度尚可，主力不可用时兜底。默认普通网页检索（无原生条数参数，本地截断），支持双边日期与域名筛选。
+- `linkup`: **备选**：质量约 70 分档、额度尚可，主力不可用时兜底。默认 `depth=standard`、`outputType=searchResults`，支持域名与日期筛选（同日窗口自动走本地精筛）。
+
+**特殊渠道（仅原生显式调用，不进 `all` 与默认优先级）**
+
+- `zhihu`: 通过知乎大语言模型返回中文综述与观点，通常不返回可核验来源链接；不支持时间与语言筛选，仅显式调用。
+- `doubao`: 仅有文字搜索图片功能，仅在需要文字搜图时显式调用，不作网页检索。
 
 ## 用法
 
@@ -40,16 +56,16 @@ CLI 不自动读取 `.env`. 只有显式传入 `--env <文件>` 才读取该文�
 在 skill 根目录运行（其他目录使用绝对路径）：
 
 ```bash
-# 省略渠道：按优先级只取一家，非 200 再试下一家
+# 省略渠道：按优先级权重降级选一家（第一梯队权重 2 优先于权重 1，同权随机），适配失败才试下一家
 node scripts/platypus.js --env .env --search "Node.js fetch" --limit 3
-# 并发：六家或点名多家，每条链接合票后再取前 N 条
+# 并发：11 家全开（排除 zhihu/doubao）或点名多家，每条链接按 RRF 系数合票后再取前 N 条
 node scripts/platypus.js --env .env --provider all --search "Node.js fetch" --max_per_host 2
 node scripts/platypus.js --env .env --provider exa,tavily --search "Python tutorial" --site_path docs.python.org/3 --limit 3
 # 单一渠道：可追加原生字段
 node scripts/platypus.js --env .env --provider tavily --search "Artemis" --topic news
 ```
 
-`all` 和优先级候选都是 Exa、Tavily、Keenable、Perplexity、AnySearch、Brave（默认优先级从高到低）。AnySearch 作为一家投票。知乎、豆包和待移除的 Ollama 仅保留原生命令，Jina 未注册。
+`all` 和默认优先级候选包含全部 11 家网页搜索渠道（排除 `zhihu`、`doubao` 两个特殊渠道）：主力档 `exa`、`keenable`、`perplexity`、`epochal`、`parallel`（默认权重 2，RRF 系数 1.5）；兜底档 `brave`、`tavily`（权重 1，系数 1.0）、`you`（权重 1，系数 0.8）、`anysearch`（权重 1，系数 0.5）；备选档 `tinyfish`、`linkup`（权重 1，系数 0.5）。同权渠道每次请求随机排序。AnySearch 作为一家投票。知乎、豆包和待移除的 Ollama 仅保留原生命令，Jina 暂未注册。
 
 - 公共字段：`--search`、`--limit`（默认 5）、`--include_domains`、`--exclude_domains`、`--snippet_max_chars`、`--after`、`--before`、`--title_contains`、`--url_contains`、`--site_path`、`--max_per_host`。规则和输出见 [统一搜索](references/search.md)。
 - 仅显式单家可以透传专属参数；与生成的查询、数量、日期等同名会报错。`PLATYPUS_PRIORITY` 只管选择和降级，`PLATYPUS_RRF_COEFFICIENTS` 只管并发计分，见 [配置](references/config.md)。

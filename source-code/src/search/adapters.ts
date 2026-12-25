@@ -1,29 +1,53 @@
 import type { GetConfig } from '../config.js';
 import { anysearchRequest } from '../providers/anysearch.js';
 import { braveRequest } from '../providers/brave.js';
+import { epochalRequest } from '../providers/epochal.js';
 import { exaRequest } from '../providers/exa.js';
 import { keenableRequest } from '../providers/keenable.js';
+import { linkupRequest } from '../providers/linkup.js';
+import { parallelRequest } from '../providers/parallel.js';
 import { perplexityRequest } from '../providers/perplexity.js';
+import {
+  extractHeaderRequestId,
+  formatHttpError,
+  isRedirectStatus,
+} from '../providers/safe-http.js';
 import { tavilyRequest } from '../providers/tavily.js';
+import { tinyfishRequest } from '../providers/tinyfish.js';
+import { youRequest } from '../providers/you.js';
 import type { Provider, Search } from './options.js';
 import { type Plan, plan } from './plan.js';
 import {
+  REDACT_UPSTREAM_ERROR_PROVIDERS,
   ResponseError,
   type Vote,
   collect,
   counters,
   extractErrorMessage,
-  safeRequestId,
 } from './results.js';
 
 const requests = {
   anysearch: anysearchRequest,
   brave: braveRequest,
+  epochal: epochalRequest,
   exa: exaRequest,
   keenable: keenableRequest,
+  linkup: linkupRequest,
+  parallel: parallelRequest,
   perplexity: perplexityRequest,
   tavily: tavilyRequest,
+  tinyfish: tinyfishRequest,
+  you: youRequest,
 };
+
+const REDACT_ERROR_BODY_PROVIDERS = new Set<Provider>([
+  'keenable',
+  'epochal',
+  'parallel',
+  'you',
+  'tinyfish',
+  'linkup',
+]);
 
 export type FailureKind =
   | 'http_error'
@@ -41,7 +65,12 @@ export interface ProviderFailure {
   reason: string;
 }
 
-export type SkipReason = 'not_configured' | 'not_needed' | 'brave_date_range' | 'plan_failed';
+export type SkipReason =
+  | 'not_configured'
+  | 'not_needed'
+  | 'brave_date_range'
+  | 'linkup_date_range'
+  | 'plan_failed';
 
 export interface ProviderSkip {
   provider: Provider;
@@ -67,7 +96,7 @@ function sanitizeReason(raw: string, secrets: string[]): string | undefined {
       /\b(?:api[_-]?key|token|secret|password|authorization|x-api-key|x-subscription-token)\s*[:=]\s*["']?[^\s"',;]+["']?/giu,
       '[REDACTED]',
     )
-    .replace(/\b(?:sk|tvly|pplx|BSA)[-_A-Za-z0-9]{8,}\b/gu, '[REDACTED]')
+    .replace(/\b(?:sk|tvly|pplx|BSA|ek)[-_A-Za-z0-9]{8,}\b/gu, '[REDACTED]')
     // biome-ignore lint/suspicious/noControlCharactersInRegex: strip non-printable control characters from upstream messages
     .replace(/[\u0000-\u001F\u007F]+/gu, ' ')
     .replace(/\s+/gu, ' ')
@@ -144,7 +173,9 @@ export function prepare(name: Provider, s: Search, getConfig: GetConfig, timeout
   let skipReason: SkipReason = 'not_needed';
   try {
     p = plan(name, s);
-    if (p.time === null) skipReason = 'brave_date_range';
+    if (p.time === null) {
+      skipReason = name === 'linkup' ? 'linkup_date_range' : 'brave_date_range';
+    }
   } catch (error) {
     if (s.mode === 'single') throw error;
     skipReason = 'plan_failed';
@@ -205,31 +236,24 @@ export function prepare(name: Provider, s: Search, getConfig: GetConfig, timeout
       }
 
       info.http_status = response.status;
-      const headerRequestId = safeRequestId(
-        response.headers.get('X-Request-ID') ?? response.headers.get('X-Request-Id'),
-      );
+      const headerRequestId = extractHeaderRequestId(response.headers);
 
       if (response.status !== 200) {
-        if (response.status >= 300 && response.status < 400) {
+        if (isRedirectStatus(response.status)) {
           await response.body?.cancel().catch(() => {});
-          return fail('http_error', `HTTP ${response.status} (redirect not followed)`);
+          return fail('http_error', formatHttpError(response.status));
         }
         // AnySearch and Keenable error bodies must never be read or returned.
         if (name === 'anysearch') {
           await response.body?.cancel().catch(() => {});
           return fail(
             'http_error',
-            `HTTP ${response.status}; request_id=${headerRequestId ?? 'unknown'}`,
+            formatHttpError(response.status, headerRequestId, { alwaysIncludeRequestId: true }),
           );
         }
-        if (name === 'keenable') {
+        if (REDACT_ERROR_BODY_PROVIDERS.has(name)) {
           await response.body?.cancel().catch(() => {});
-          return fail(
-            'http_error',
-            headerRequestId
-              ? `HTTP ${response.status}; request_id=${headerRequestId}`
-              : `HTTP ${response.status}`,
-          );
+          return fail('http_error', formatHttpError(response.status, headerRequestId));
         }
         const detail = await readSafeErrorMessage(response, secrets);
         return fail(
@@ -266,6 +290,19 @@ export function prepare(name: Provider, s: Search, getConfig: GetConfig, timeout
             }
             const base = error.detail ? `invalid_response: ${error.detail}` : 'invalid_response';
             return fail('invalid_response', `${base}; request_id=${reqId}`);
+          }
+          if (REDACT_UPSTREAM_ERROR_PROVIDERS.has(name)) {
+            const reqId = error.requestId ?? headerRequestId;
+            if (error.kind === 'upstream_error') {
+              return fail(
+                'upstream_error',
+                reqId
+                  ? `upstream_error (HTTP ${response.status}); request_id=${reqId}`
+                  : `upstream_error (HTTP ${response.status})`,
+              );
+            }
+            const base = error.detail ? `invalid_response: ${error.detail}` : 'invalid_response';
+            return fail('invalid_response', reqId ? `${base}; request_id=${reqId}` : base);
           }
           const detail = error.detail ? sanitizeReason(error.detail, secrets) : undefined;
           return fail(error.kind, detail ? `${error.kind}: ${detail}` : error.kind);

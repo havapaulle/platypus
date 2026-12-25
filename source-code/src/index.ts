@@ -5,40 +5,55 @@ import { type GetConfig, loadConfig } from './config.js';
 import { anysearch } from './providers/anysearch.js';
 import { brave } from './providers/brave.js';
 import { doubao } from './providers/doubao.js';
+import { epochal } from './providers/epochal.js';
 import { exa } from './providers/exa.js';
 // beta: jina 暂时关闭（2026-12-25 Zen 决定：无 key、未实测），不注册。恢复时取消下面三处注释。
 // import { jina } from './providers/jina.js';
 import { keenable } from './providers/keenable.js';
+import { linkup } from './providers/linkup.js';
 import { ollama } from './providers/ollama.js';
+import { parallel } from './providers/parallel.js';
 import { perplexity } from './providers/perplexity.js';
 import { tavily } from './providers/tavily.js';
+import { tinyfish } from './providers/tinyfish.js';
 import type { ProviderResponse, SearchProvider } from './providers/types.js';
+import { you } from './providers/you.js';
 import { zhihu } from './providers/zhihu.js';
 import { candidates } from './search/options.js';
 import { unified } from './search/run.js';
 
 const providers: Record<string, SearchProvider> = {
   anysearch,
-  doubao,
   brave,
+  doubao,
+  epochal,
   exa,
   // jina, // beta: 暂时关闭，不注册
   keenable,
+  linkup,
   ollama,
+  parallel,
   perplexity,
   tavily,
+  tinyfish,
+  you,
   zhihu,
 };
 const requiredProviderConfig: Record<keyof typeof providers, string> = {
   anysearch: 'PLATYPUS_ANYSEARCH_API_KEY',
-  doubao: 'PLATYPUS_DOUBAO_API_KEY',
   brave: 'PLATYPUS_BRAVE_API_KEY',
+  doubao: 'PLATYPUS_DOUBAO_API_KEY',
+  epochal: 'PLATYPUS_EPOCHAL_API_KEY',
   exa: 'PLATYPUS_EXA_API_KEY',
   // jina: 'PLATYPUS_JINA_API_KEY', // beta: 暂时关闭
   keenable: 'PLATYPUS_KEENABLE_API_KEY',
+  linkup: 'PLATYPUS_LINKUP_API_KEY',
   ollama: 'PLATYPUS_OLLAMA_API_KEY',
+  parallel: 'PLATYPUS_PARALLEL_API_KEY',
   perplexity: 'PLATYPUS_PERPLEXITY_API_KEY',
   tavily: 'PLATYPUS_TAVILY_API_KEY',
+  tinyfish: 'PLATYPUS_TINYFISH_API_KEY',
+  you: 'PLATYPUS_YOU_API_KEY',
   zhihu: 'PLATYPUS_ZHIHU_API_KEY',
 };
 const help = `用法: ${CLI_COMMAND} [全局选项] [--provider all|exa,tavily|exa] --search <关键词> [--limit 5]

@@ -1,5 +1,16 @@
+import { safeRequestId } from '../providers/safe-http.js';
 import { type Provider, type Search, display, matches, validDay } from './options.js';
 import type { Plan } from './plan.js';
+
+export { safeRequestId };
+
+export const REDACT_UPSTREAM_ERROR_PROVIDERS = new Set<Provider>([
+  'epochal',
+  'parallel',
+  'you',
+  'tinyfish',
+  'linkup',
+]);
 
 type Row = Record<string, unknown>;
 function record(value: unknown): Row {
@@ -26,12 +37,6 @@ export class ResponseError extends Error {
     this.code = extra?.code;
     this.requestId = extra?.requestId;
   }
-}
-
-export function safeRequestId(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return /^[\w.:-]{1,64}$/u.test(trimmed) ? trimmed : undefined;
 }
 
 export function extractErrorMessage(body: unknown): string | undefined {
@@ -74,13 +79,24 @@ function rows(p: Plan, body: unknown): unknown[] {
       throw new ResponseError('upstream_error', undefined, { requestId });
     }
     list = record(root.data).results;
+  } else if (p.name === 'parallel' && root.type === 'error') {
+    throw new ResponseError('upstream_error', undefined, {
+      requestId: safeRequestId(root.request_id),
+    });
   } else if (root.error) {
+    if (REDACT_UPSTREAM_ERROR_PROVIDERS.has(p.name)) {
+      throw new ResponseError('upstream_error', undefined, {
+        requestId: safeRequestId(root.request_id),
+      });
+    }
     throw new ResponseError('upstream_error', extractErrorMessage(root));
   }
   if (p.name === 'brave') {
     const block = p.params.result_filter === 'news' ? 'news' : 'web';
     list = record(root[block]).results;
     if (root[block] === undefined && record(root.query).more_results_available === false) return [];
+  } else if (p.name === 'you') {
+    list = record(root.results).web;
   }
   if (!Array.isArray(list)) {
     throw new ResponseError('invalid_response', 'missing results array');
@@ -89,7 +105,7 @@ function rows(p: Plan, body: unknown): unknown[] {
 }
 
 function fields(name: Provider, row: Row, max: number) {
-  const title = display(text(row.title)) || null;
+  const title = display(text(name === 'linkup' ? row.name : row.title)) || null;
   let snippet = text(row.snippet);
   let date = row.published_at;
   switch (name) {
@@ -105,6 +121,16 @@ function fields(name: Provider, row: Row, max: number) {
       date = row.publishedDate;
       break;
     }
+    case 'linkup':
+      snippet = text(row.content);
+      date = row.publishedAt;
+      break;
+    case 'parallel':
+      snippet = Array.isArray(row.excerpts)
+        ? row.excerpts.map(text).filter(Boolean).join('\n\n')
+        : '';
+      date = row.publish_date;
+      break;
     case 'perplexity':
       date = row.date;
       break;
@@ -112,6 +138,21 @@ function fields(name: Provider, row: Row, max: number) {
       snippet = text(row.content);
       date = row.published_date;
       break;
+    case 'tinyfish':
+      date = row.date;
+      break;
+    case 'you': {
+      const contents = record(row.contents);
+      const highlights = Array.isArray(contents.highlights)
+        ? contents.highlights.map(text).filter(Boolean).join('\n\n')
+        : '';
+      const snippets = Array.isArray(row.snippets)
+        ? row.snippets.map(text).filter(Boolean).join(' … ')
+        : '';
+      snippet = highlights || snippets || text(row.description);
+      date = row.page_age;
+      break;
+    }
   }
   const points = Array.from(snippet);
   return {
@@ -133,6 +174,19 @@ function utcDay(value: string | null) {
     return;
   const time = Date.parse(value);
   if (Number.isFinite(time)) return new Date(time).toISOString().slice(0, 10);
+}
+
+function calendarDay(value: string | null) {
+  if (!value) return;
+  const utc = utcDay(value);
+  if (utc) return utc;
+  if (/^\d{4}-\d\d-\d\d$/u.test(value) && validDay(value)) return value;
+  if (
+    /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?$/iu.test(value) &&
+    validDay(value.slice(0, 10))
+  ) {
+    return value.slice(0, 10);
+  }
 }
 
 function reject(
@@ -158,6 +212,22 @@ function reject(
     if (!day) return 'unknown_date';
     if ((s.dates.start && day <= s.dates.start) || (s.dates.end && day >= s.dates.end))
       return 'outside_dates';
+  }
+  if (name === 'parallel' && s.dates.end) {
+    const day = calendarDay(data.published_at);
+    if (!day) return 'unknown_date';
+    if ((s.dates.start && day <= s.dates.start) || day >= s.dates.end) return 'outside_dates';
+  }
+  if (name === 'you' && (s.dates.start || s.dates.end) && !(s.dates.lower && s.dates.upper)) {
+    const day = calendarDay(data.published_at);
+    if (!day) return 'unknown_date';
+    if ((s.dates.start && day <= s.dates.start) || (s.dates.end && day >= s.dates.end))
+      return 'outside_dates';
+  }
+  if (name === 'linkup' && s.dates.lower && s.dates.upper && s.dates.lower === s.dates.upper) {
+    const day = calendarDay(data.published_at);
+    if (!day) return 'unknown_date';
+    if (day !== s.dates.lower) return 'outside_dates';
   }
 }
 

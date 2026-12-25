@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { epochal } from '../providers/epochal.js';
+import { linkup } from '../providers/linkup.js';
+import { parallel } from '../providers/parallel.js';
+import { tinyfish } from '../providers/tinyfish.js';
+import { you } from '../providers/you.js';
 import { parseSearch } from './options.js';
 import { plan } from './plan.js';
 import { canonical, collect, counters, fuse } from './results.js';
@@ -9,20 +14,36 @@ function search(args: string[], config: Record<string, string> = {}) {
   return parseSearch(['--search', '123', ...args], (key) => config[key], '2026-01-01');
 }
 
-test('priority and fusion use the same six channels but independent configuration', () => {
+test('priority and fusion use the same eleven channels with default tiers and overrides', () => {
   const settings = {
     PLATYPUS_PRIORITY: '{"anysearch":20,"exa":10}',
-    PLATYPUS_RRF_COEFFICIENTS: '{"exa":1.5}',
+    PLATYPUS_RRF_COEFFICIENTS: '{"exa":2.0}',
   };
   const priority = search([], settings);
   const all = search(['--provider', 'all'], settings);
   assert.equal(priority.names[0], 'anysearch');
-  assert.equal(all.names.length, 6);
+  assert.equal(all.names.length, 11);
   assert.deepEqual(new Set(priority.names), new Set(all.names));
   assert.equal(plan('exa', priority).coefficient, 1);
-  assert.equal(plan('exa', all).coefficient, 1.5);
+  assert.equal(plan('exa', all).coefficient, 2.0);
+  assert.equal(plan('epochal', all).coefficient, 1.5);
+  assert.equal(plan('parallel', all).coefficient, 1.5);
+  assert.equal(plan('you', all).coefficient, 0.8);
+  assert.equal(plan('anysearch', all).coefficient, 0.5);
+  assert.equal(plan('tinyfish', all).coefficient, 0.5);
+  assert.equal(plan('linkup', all).coefficient, 0.5);
   assert.throws(() => search([], { PLATYPUS_PRIORITY: '{"jina":5}' }));
   assert.throws(() => search(['--provider', 'all'], { PLATYPUS_RRF_COEFFICIENTS: '{"exa":0}' }));
+});
+
+test('blank PLATYPUS_RRF_COEFFICIENTS does not throw and uses defaults', () => {
+  for (const value of ['', '   ']) {
+    const all = search(['--provider', 'all'], { PLATYPUS_RRF_COEFFICIENTS: value });
+    assert.equal(plan('exa', all).coefficient, 1.5);
+    assert.equal(plan('brave', all).coefficient, 1.0);
+    assert.equal(plan('you', all).coefficient, 0.8);
+    assert.equal(plan('anysearch', all).coefficient, 0.5);
+  }
 });
 
 test('preflight rejects unsupported modes, incompatible filters, and ambiguous paths', () => {
@@ -59,6 +80,7 @@ test('preflight rejects unsupported modes, incompatible filters, and ambiguous p
 test('single-provider merge preserves nested native parameters, rejects generated keys', () => {
   const exa = search(['--provider', 'exa', '--contents', '{"text":true}', '--custom', '[1,2]']);
   assert.deepEqual(plan('exa', exa).params, {
+    type: 'auto',
     query: '123',
     numResults: 5,
     contents: { text: true },
@@ -182,7 +204,7 @@ test('only the earliest eligible vote counts, then global host cap before limit'
     stats.tavily,
   );
   const { results } = fuse(s, [...exa, ...tavily], stats);
-  assert.equal(results[0]?.score, 2 / 62);
+  assert.equal(results[0]?.score, 1.5 / 62 + 1.0 / 62);
   assert.deepEqual(results[0]?.source_ranks, { exa: 2, tavily: 2 });
   assert.equal(results[1]?.url, 'https://www.example.com/');
   assert.equal(stats.exa.duplicates, 1);
@@ -204,7 +226,7 @@ test('no configured providers produces structured failure without sending reques
   assert.equal(result.ok, false);
   assert.equal(data.shortfall, 5);
   assert.deepEqual(data.failures, []);
-  assert.equal(data.skipped.length, 6);
+  assert.equal(data.skipped.length, 11);
   for (const item of data.skipped) {
     assert.equal(item.reason, 'not_configured');
   }
@@ -214,21 +236,25 @@ test('no configured providers produces structured failure without sending reques
   }
 });
 
-test('equal priority randomizes the first choice and the fallback order', (t) => {
-  const names = search(['--provider', 'all']).names;
+test('equal priority randomizes within each weight tier while keeping tier-1 before tier-2', (t) => {
+  const tier1 = new Set(['exa', 'keenable', 'perplexity', 'epochal', 'parallel']);
+  const tier2 = new Set(['brave', 'tavily', 'anysearch', 'you', 'tinyfish', 'linkup']);
   let draw = 0;
-  const random = t.mock.method(Math, 'random', () => ++draw / 10);
-  assert.deepEqual(search([]).names, names);
-  random.mock.mockImplementation(() => --draw / 10);
-  assert.deepEqual(search([]).names, [...names].reverse());
-  assert.deepEqual(search(['--provider', 'all']).names, names);
+  const random = t.mock.method(Math, 'random', () => ++draw / 100);
+  const asc = search([]).names;
+  assert.deepEqual(new Set(asc.slice(0, 5)), tier1);
+  assert.deepEqual(new Set(asc.slice(5)), tier2);
+  random.mock.mockImplementation(() => --draw / 100);
+  const desc = search([]).names;
+  assert.deepEqual(desc.slice(0, 5), [...asc.slice(0, 5)].reverse());
+  assert.deepEqual(desc.slice(5), [...asc.slice(5)].reverse());
 });
 
-test('partial priority defaults to one and blank priority uses defaults', () => {
+test('partial priority defaults to tier weight and blank priority uses defaults', () => {
   for (const value of ['', '   ']) {
-    assert.equal(search([], { PLATYPUS_PRIORITY: value }).names.length, 6);
+    assert.equal(search([], { PLATYPUS_PRIORITY: value }).names.length, 11);
   }
-  const { names } = search([], { PLATYPUS_PRIORITY: '{"tavily":2,"brave":0.5}' });
+  const { names } = search([], { PLATYPUS_PRIORITY: '{"tavily":5,"brave":0.5}' });
   assert.equal(names[0], 'tavily');
   assert.equal(names.at(-1), 'brave');
 });
@@ -304,7 +330,7 @@ test('priority retries HTTP 200 business errors and broken JSON until an adapter
   assert.equal(data.providers.brave.requested, 0);
   assert.deepEqual(
     data.skipped.map((item: { provider: string; reason: string }) => item.reason),
-    ['not_needed', 'not_needed'],
+    Array(7).fill('not_needed'),
   );
 });
 
@@ -339,22 +365,30 @@ test('fusion uses adapter success for partial and total HTTP 200 failures', asyn
 });
 
 test('all skips only Brave outside its date range and isolates missing configuration', async (t) => {
-  // Three endpoints are fixed; intercept only transport, not request building or response parsing.
   const request = t.mock.method(globalThis, 'fetch', async (url: string) => {
     const results = [{ ...hit, published_at: '9999-01-01T00:00:00Z' }];
-    return Response.json(
-      url.includes('anysearch.com') ? { code: 0, data: { results } } : { results },
-    );
+    if (url.includes('anysearch.com')) return Response.json({ code: 0, data: { results } });
+    if (url.includes('ydc-index.io')) {
+      return Response.json({
+        results: { web: [{ ...hit, page_age: '9999-01-01T00:00:00' }] },
+      });
+    }
+    if (url.includes('linkup.so')) {
+      return Response.json({
+        results: [{ name: 'Example', url: hit.url, content: 'text', publishedAt: '9999-01-01' }],
+      });
+    }
+    return Response.json({ results });
   });
   const today = new Date().toISOString().slice(0, 10);
   const args = ['--search', 'x', '--provider', 'all', '--after', today];
   const result = await unified(args, configured, 1000);
   const { providers, results } = JSON.parse(result.rawResponse);
   assert.equal(result.ok, true);
-  assert.equal(request.mock.callCount(), 5);
+  assert.equal(request.mock.callCount(), 10);
   assert.equal(providers.brave.reason, 'brave_date_range');
   assert.equal(providers.brave.requested, 0);
-  assert.equal(results[0].providers.length, 5);
+  assert.equal(results[0].providers.length, 10);
   const missing = await unified(
     args,
     (name) => (name.includes('BRAVE') ? undefined : configured(name)),
@@ -362,7 +396,7 @@ test('all skips only Brave outside its date range and isolates missing configura
   );
   assert.equal(missing.ok, true);
   assert.equal(JSON.parse(missing.rawResponse).providers.brave.reason, 'not_configured');
-  assert.equal(request.mock.callCount(), 10);
+  assert.equal(request.mock.callCount(), 20);
 });
 
 test('shared hosting and public-suffix domains work in include_domains, exclude_domains, and site_path', () => {
@@ -656,4 +690,502 @@ test('timeout and skipped date-range are separated cleanly in failures and skipp
     },
   ]);
   assert.deepEqual(data.skipped, [{ provider: 'brave', reason: 'brave_date_range' }]);
+});
+
+test('brave pushes include_domains and site_path into q via site: syntax', () => {
+  const single = search(['--include_domains', '["docs.python.org"]']);
+  assert.equal(plan('brave', single).params.q, '123 site:docs.python.org');
+  const multi = search(['--include_domains', '["nodejs.org","python.org"]']);
+  assert.equal(plan('brave', multi).params.q, '123 (site:nodejs.org OR site:python.org)');
+  const site = search(['--site_path', 'docs.python.org/3']);
+  assert.equal(plan('brave', site).params.q, '123 site:docs.python.org');
+});
+
+test('new providers plan defaults, domain/date mappings, and Chinese You.com language', () => {
+  const zh = parseSearch(
+    [
+      '--search',
+      '个人养老金政策',
+      '--include_domains',
+      '["gov.cn"]',
+      '--exclude_domains',
+      '["spam.com"]',
+      '--after',
+      '2025-12-31',
+      '--before',
+      '2026-01-02',
+    ],
+    () => undefined,
+    '2026-01-10',
+  );
+
+  const ep = plan('epochal', zh);
+  assert.equal(ep.params.num_results, 10);
+  assert.equal(ep.params.include_text, false);
+  assert.equal(ep.params.max_snippet_characters, 1000);
+  assert.deepEqual(ep.params.domains, ['gov.cn']);
+  assert.deepEqual(ep.params.exclude_domains, ['spam.com']);
+  assert.equal(ep.params.published_after, '2026-01-01T00:00:00Z');
+  assert.equal(ep.params.published_before, '2026-01-01T23:59:59Z');
+
+  const par = plan('parallel', zh);
+  assert.equal(par.params.mode, 'fast');
+  assert.deepEqual(par.params.search_queries, ['个人养老金政策']);
+  assert.deepEqual(par.params.advanced_settings, {
+    max_results: 10,
+    source_policy: {
+      include_domains: ['gov.cn'],
+      exclude_domains: ['spam.com'],
+      after_date: '2026-01-01',
+    },
+  });
+
+  const youPlan = plan('you', zh);
+  assert.equal(youPlan.params.language, 'ZH-HANS');
+  assert.deepEqual(youPlan.params.extraction, { extraction_mode: 'highlights' });
+  assert.equal(youPlan.params.freshness, '2026-01-01to2026-01-01');
+  assert.deepEqual(youPlan.params.include_domains, ['gov.cn']);
+  assert.equal(youPlan.params.exclude_domains, undefined);
+
+  const tf = plan('tinyfish', zh);
+  assert.equal(tf.params.include_domains, 'gov.cn');
+  assert.equal(tf.params.exclude_domains, 'spam.com');
+  assert.equal(tf.params.after_date, '2026-01-01');
+  assert.equal(tf.params.before_date, '2026-01-01');
+
+  const lk = plan('linkup', zh);
+  assert.equal(lk.params.depth, 'standard');
+  assert.equal(lk.params.outputType, 'searchResults');
+  assert.equal(lk.params.fromDate, undefined);
+  assert.equal(lk.params.toDate, '2026-01-01');
+});
+
+test('new providers extract fields and enforce local date boundaries', () => {
+  const s = search(['--after', '2025-12-31', '--before', '2026-01-02']);
+
+  // Parallel local upper-bound check
+  const parStats = counters();
+  const parVotes = collect(
+    plan('parallel', s),
+    s,
+    {
+      results: [
+        {
+          url: 'https://a.example/',
+          title: 'A',
+          publish_date: '2026-01-01',
+          excerpts: ['p1', 'p2'],
+        },
+        { url: 'https://b.example/', title: 'B', publish_date: '2026-01-02', excerpts: ['late'] },
+        { url: 'https://c.example/', title: 'C', publish_date: null, excerpts: ['nodate'] },
+      ],
+    },
+    parStats,
+  );
+  assert.equal(parVotes.length, 1);
+  assert.equal(parVotes[0]?.data.snippet, 'p1\n\np2');
+  assert.deepEqual(parStats.dropped_by_reason, { outside_dates: 1, unknown_date: 1 });
+
+  // You.com single-sided date local filter + highlights extraction
+  const youAfter = search(['--after', '2026-01-01']);
+  const youStats = counters();
+  const youVotes = collect(
+    plan('you', youAfter),
+    youAfter,
+    {
+      results: {
+        web: [
+          {
+            url: 'https://a.example/',
+            title: 'A',
+            page_age: '2026-01-02T09:00:00',
+            contents: { highlights: ['H1', 'H2'] },
+          },
+          {
+            url: 'https://b.example/',
+            title: 'B',
+            page_age: '2026-01-01T23:59:59',
+            description: 'old',
+          },
+        ],
+      },
+    },
+    youStats,
+  );
+  assert.equal(youVotes.length, 1);
+  assert.equal(youVotes[0]?.data.snippet, 'H1\n\nH2');
+  assert.deepEqual(youStats.dropped_by_reason, { outside_dates: 1 });
+
+  // Linkup single-day local filter + name/content extraction
+  const lkStats = counters();
+  const lkVotes = collect(
+    plan('linkup', s),
+    s,
+    {
+      results: [
+        { name: 'Match', url: 'https://a.example/', content: 'body', publishedAt: '2026-01-01' },
+        { name: 'Earlier', url: 'https://b.example/', content: 'body', publishedAt: '2025-12-31' },
+      ],
+    },
+    lkStats,
+  );
+  assert.equal(lkVotes.length, 1);
+  assert.equal(lkVotes[0]?.data.title, 'Match');
+  assert.equal(lkVotes[0]?.data.snippet, 'body');
+  assert.deepEqual(lkStats.dropped_by_reason, { outside_dates: 1 });
+});
+
+test('new providers cancel non-200 error bodies without leaking upstream body', async (t) => {
+  let leaked = false;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const stream = new ReadableStream(
+      {
+        pull(controller) {
+          leaked = true;
+          controller.enqueue(new TextEncoder().encode('{"error":"SECRET_NEW_PROVIDER_ERR"}'));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return new Response(stream, { status: 403, headers: { 'X-Request-Id': 'req-new-403' } });
+  });
+  const result = await unified(
+    ['--search', 'x', '--provider', 'epochal,parallel,you,tinyfish,linkup'],
+    configured,
+    1000,
+  );
+  const data = JSON.parse(result.rawResponse);
+  assert.equal(result.ok, false);
+  assert.equal(leaked, false);
+  assert.equal(result.rawResponse.includes('SECRET_NEW_PROVIDER_ERR'), false);
+  assert.equal(data.failures.length, 5);
+  for (const item of data.failures) {
+    assert.equal(item.kind, 'http_error');
+    assert.equal(item.http_status, 403);
+    assert.equal(item.reason, 'HTTP 403; request_id=req-new-403');
+  }
+});
+
+test('new providers drop HTTP 200 business error bodies across single, partial fusion, and fallback', async (t) => {
+  const marker = 'UPSTREAM_SENSITIVE_MARKER_200';
+  const badHeaderId = 'invalid id with spaces';
+
+  // 1. All 5 new providers return HTTP 200 business error (without type) + invalid header request ID
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.includes('exa.ai')) {
+      return Response.json({ results: [hit] });
+    }
+    if (url.includes('parallel.ai')) {
+      return Response.json(
+        { error: { message: `${marker}-parallel-generic` }, request_id: 'par-req-200' },
+        { status: 200, headers: { 'X-Request-Id': badHeaderId } },
+      );
+    }
+    return Response.json(
+      { error: { message: `${marker}-generic` } },
+      { status: 200, headers: { 'X-Request-ID': 'valid-req-200' } },
+    );
+  });
+
+  // Fusion partial success (5 new providers fail with 200 business error, Exa succeeds)
+  const partial = await unified(
+    ['--search', 'x', '--provider', 'epochal,parallel,you,tinyfish,linkup,exa'],
+    configured,
+    1000,
+  );
+  const partialData = JSON.parse(partial.rawResponse);
+  assert.equal(partial.ok, true);
+  assert.equal(partialData.results.length, 1);
+  assert.equal(partial.rawResponse.includes(marker), false);
+  assert.equal(partial.rawResponse.includes(badHeaderId), false);
+  assert.equal(partialData.failures.length, 5);
+  for (const item of partialData.failures) {
+    assert.equal(item.kind, 'upstream_error');
+    assert.equal(item.http_status, 200);
+    if (item.provider === 'parallel') {
+      assert.equal(item.reason, 'upstream_error (HTTP 200); request_id=par-req-200');
+    } else {
+      assert.equal(item.reason, 'upstream_error (HTTP 200); request_id=valid-req-200');
+    }
+    assert.equal(partialData.providers[item.provider].reason, item.reason);
+  }
+
+  // Priority fallback success (5 new providers prioritized above Exa, all fail with 200 business error)
+  const fallbackConfig = (key: string) => {
+    if (key === 'PLATYPUS_PRIORITY') {
+      return JSON.stringify({
+        epochal: 100,
+        parallel: 90,
+        you: 80,
+        tinyfish: 70,
+        linkup: 60,
+        exa: 50,
+      });
+    }
+    return configured(key);
+  };
+  const fallback = await unified(['--search', 'x'], fallbackConfig, 1000);
+  const fallbackData = JSON.parse(fallback.rawResponse);
+  assert.equal(fallback.ok, true);
+  assert.equal(fallbackData.results.length, 1);
+  assert.equal(fallback.rawResponse.includes(marker), false);
+  assert.equal(fallback.rawResponse.includes(badHeaderId), false);
+  assert.equal(fallbackData.failures.length, 5);
+  for (const item of fallbackData.failures) {
+    assert.equal(item.kind, 'upstream_error');
+    assert.equal(item.http_status, 200);
+  }
+
+  // 2. Parallel with type="error" and structural invalid_response keep fixed diagnostics without leaking body
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.includes('parallel.ai')) {
+      return Response.json(
+        { type: 'error', error: { message: `${marker}-parallel-typed` } },
+        { status: 200, headers: { 'X-Request-Id': badHeaderId } },
+      );
+    }
+    return Response.json(
+      { message: `${marker}-struct`, results: 'not-an-array' },
+      { status: 200, headers: { 'X-Request-Id': 'req-struct-1' } },
+    );
+  });
+  const typedAndStruct = await unified(
+    ['--search', 'x', '--provider', 'parallel,epochal'],
+    configured,
+    1000,
+  );
+  const typedData = JSON.parse(typedAndStruct.rawResponse);
+  assert.equal(typedAndStruct.ok, false);
+  assert.equal(typedAndStruct.rawResponse.includes(marker), false);
+  assert.equal(typedAndStruct.rawResponse.includes(badHeaderId), false);
+  assert.deepEqual(typedData.failures, [
+    {
+      provider: 'parallel',
+      kind: 'upstream_error',
+      http_status: 200,
+      reason: 'upstream_error (HTTP 200)',
+    },
+    {
+      provider: 'epochal',
+      kind: 'invalid_response',
+      http_status: 200,
+      reason: 'invalid_response: missing results array; request_id=req-struct-1',
+    },
+  ]);
+});
+
+test('epochal domain planning handles mutually exclusive, partial overlap, and parent-child domains', () => {
+  // 1. Completely mutually exclusive -> rejected at parseSearch, and direct plan() refuses empty whitelist
+  assert.throws(
+    () => search(['--include_domains', '["github.com"]', '--exclude_domains', '["github.com"]']),
+    /互斥/u,
+  );
+  assert.throws(
+    () =>
+      search(['--include_domains', '["sub.github.com"]', '--exclude_domains', '["github.com"]']),
+    /互斥/u,
+  );
+  const manualExclusive = {
+    ...search(['--include_domains', '["github.com"]']),
+    exclude: ['github.com'],
+  };
+  assert.throws(() => plan('epochal', manualExclusive), /互斥/u);
+
+  // 2. Partial overlap (exact duplicate & excluded parent covering included subdomain)
+  const partialExact = search([
+    '--include_domains',
+    '["nodejs.org","github.com"]',
+    '--exclude_domains',
+    '["github.com"]',
+  ]);
+  const partialExactPlan = plan('epochal', partialExact);
+  assert.deepEqual(partialExactPlan.params.domains, ['nodejs.org']);
+  assert.deepEqual(partialExactPlan.params.exclude_domains, ['github.com']);
+
+  const partialSub = search([
+    '--include_domains',
+    '["nodejs.org","docs.github.com"]',
+    '--exclude_domains',
+    '["github.com"]',
+  ]);
+  const partialSubPlan = plan('epochal', partialSub);
+  assert.deepEqual(partialSubPlan.params.domains, ['nodejs.org']);
+  assert.deepEqual(partialSubPlan.params.exclude_domains, ['github.com']);
+
+  // 3. Parent-child domain (included parent, excluded subdomain) preserved and locally verified
+  const parentChild = search([
+    '--include_domains',
+    '["gov.cn"]',
+    '--exclude_domains',
+    '["sz.gov.cn"]',
+  ]);
+  const parentChildPlan = plan('epochal', parentChild);
+  assert.deepEqual(parentChildPlan.params.domains, ['gov.cn']);
+  assert.deepEqual(parentChildPlan.params.exclude_domains, ['sz.gov.cn']);
+
+  const stats = counters();
+  const votes = collect(
+    parentChildPlan,
+    parentChild,
+    {
+      results: [
+        { url: 'https://www.gov.cn/a', title: 'Gov', snippet: 'ok' },
+        { url: 'https://sz.gov.cn/b', title: 'SZ', snippet: 'excluded' },
+      ],
+    },
+    stats,
+  );
+  assert.equal(votes.length, 1);
+  assert.equal(votes[0]?.data.url, 'https://www.gov.cn/a');
+  assert.deepEqual(stats.dropped_by_reason, { exclude_domains: 1 });
+});
+
+test('native new providers validate request_id, reject non-200 2xx/redirects, and hide upstream errors', async (t) => {
+  const nativeProviders = [
+    { name: 'Epochal', provider: epochal },
+    { name: 'Parallel', provider: parallel },
+    { name: 'You.com', provider: you },
+    { name: 'TinyFish', provider: tinyfish },
+    { name: 'Linkup', provider: linkup },
+  ];
+
+  // 1. 401 with invalid request ID (contains spaces) & unreadable secret body
+  for (const { name, provider } of nativeProviders) {
+    let bodyRead = false;
+    let bodyCancelled = false;
+    let redirectMode: RequestRedirect | undefined;
+    t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+      redirectMode = init?.redirect;
+      const stream = new ReadableStream(
+        {
+          pull(controller) {
+            bodyRead = true;
+            controller.enqueue(new TextEncoder().encode('{"error":"SECRET_NATIVE_401"}'));
+            controller.close();
+          },
+          cancel() {
+            bodyCancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return new Response(stream, {
+        status: 401,
+        headers: { 'X-Request-Id': 'bad id with spaces' },
+      });
+    });
+    await assert.rejects(
+      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, `${name} HTTP 401`);
+        assert.equal(err.message.includes('bad id'), false);
+        assert.equal(err.message.includes('SECRET_NATIVE_401'), false);
+        return true;
+      },
+    );
+    assert.equal(redirectMode, 'manual');
+    assert.equal(bodyRead, false);
+    assert.equal(bodyCancelled, true);
+  }
+
+  // 2. 401 with valid request ID preserves validated request_id
+  for (const { name, provider } of nativeProviders) {
+    t.mock.method(globalThis, 'fetch', async () => {
+      return new Response('{"error":"SECRET"}', {
+        status: 401,
+        headers: { 'X-Request-ID': 'req-ok.401' },
+      });
+    });
+    await assert.rejects(
+      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, `${name} HTTP 401; request_id=req-ok.401`);
+        return true;
+      },
+    );
+  }
+
+  // 3. Non-200 2xx (e.g. 201) cancels body without reading and rejects
+  for (const { name, provider } of nativeProviders) {
+    let bodyRead = false;
+    t.mock.method(globalThis, 'fetch', async () => {
+      const stream = new ReadableStream(
+        {
+          pull(controller) {
+            bodyRead = true;
+            controller.enqueue(new TextEncoder().encode('{"results":[]}'));
+            controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return new Response(stream, { status: 201 });
+    });
+    await assert.rejects(
+      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, `${name} HTTP 201`);
+        return true;
+      },
+    );
+    assert.equal(bodyRead, false);
+  }
+
+  // 4. 302 redirect is not followed and cancels body without reading
+  for (const { name, provider } of nativeProviders) {
+    let bodyRead = false;
+    t.mock.method(globalThis, 'fetch', async () => {
+      const stream = new ReadableStream(
+        {
+          pull(controller) {
+            bodyRead = true;
+            controller.enqueue(new TextEncoder().encode('redirect body'));
+            controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return new Response(stream, {
+        status: 302,
+        headers: { Location: 'https://evil.example/steal' },
+      });
+    });
+    await assert.rejects(
+      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, `${name} HTTP 302 (redirect not followed)`);
+        assert.equal(err.message.includes('evil.example'), false);
+        return true;
+      },
+    );
+    assert.equal(bodyRead, false);
+  }
+
+  // 5. HTTP 200 business error does not leak upstream body
+  for (const { name, provider } of nativeProviders) {
+    t.mock.method(globalThis, 'fetch', async () => {
+      const payload =
+        name === 'Parallel'
+          ? { type: 'error', error: { message: 'NATIVE_200_MARKER' } }
+          : { error: { message: 'NATIVE_200_MARKER' } };
+      return Response.json(payload, {
+        status: 200,
+        headers: { 'X-Request-Id': 'req-biz-200' },
+      });
+    });
+    await assert.rejects(
+      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, `${name} 上游业务错误 (HTTP 200); request_id=req-biz-200`);
+        assert.equal(err.message.includes('NATIVE_200_MARKER'), false);
+        return true;
+      },
+    );
+  }
 });

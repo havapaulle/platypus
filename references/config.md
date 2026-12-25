@@ -36,9 +36,9 @@ PLATYPUS_PRIORITY='{"exa":10,"tavily":20}'
 PLATYPUS_RRF_COEFFICIENTS='{"exa":1.5,"anysearch":0.8}'
 ```
 
-- `PLATYPUS_PRIORITY` 只在省略 `--provider` 时读取。exa、tavily、keenable、perplexity、anysearch、brave 默认均为 1，空串或纯空白按未配置处理。按权重从高到低尝试，每次查询随机排列同权渠道，降级时沿用本次顺序。
-- `PLATYPUS_RRF_COEFFICIENTS` 只在多渠道时读取。默认各为 1，每张合格票得 `系数 / (60 + 原始名次)`，不影响调用顺序。
-- 两项都可省略；每个对象中未写的渠道保留各自默认值。键必须是上述六个小写名称之一，值为有限正数，非法配置在请求前报错。文件之间按整个变量覆盖，不深合并对象。
+- `PLATYPUS_PRIORITY` 只在省略 `--provider` 时读取。空串或纯空白按未配置处理，使用内置默认权重：`exa`/`keenable`/`perplexity`/`epochal`/`parallel` 为 **2**，`brave`/`tavily`/`anysearch`/`you`/`tinyfish`/`linkup` 为 **1**。按权重从高到低尝试，每次查询随机排列同权渠道，降级时沿用本次顺序。
+- `PLATYPUS_RRF_COEFFICIENTS` 只在多渠道时读取。空串或纯空白按未配置处理，使用内置默认系数：主力档（`exa`/`keenable`/`perplexity`/`epochal`/`parallel`）为 **1.5**，兜底档 `brave`/`tavily` 为 **1.0**、`you` 为 **0.8**，低权/备选档 `anysearch`/`tinyfish`/`linkup` 为 **0.5**。每张合格票得 `系数 / (60 + 原始名次)`，不影响调用顺序。
+- 两项都可省略；每个对象中未写的渠道保留各自内置默认值。键必须是上述 11 个小写名称之一，值为有限正数，非法配置在请求前报错。文件之间按整个变量覆盖，不深合并对象。
 - [统一搜索](search.md) 缺少凭据的渠道标为 `skipped`，不请求；各家最多一次。以下适配器的校验、重试和原始响应说明针对旧 `search <provider>` 命令。
 
 ## 搜索提供商变量
@@ -50,12 +50,17 @@ PLATYPUS_RRF_COEFFICIENTS='{"exa":1.5,"anysearch":0.8}'
 | `anysearch` | `PLATYPUS_ANYSEARCH_API_KEY` | 无 | `https://api.anysearch.com` | `POST https://api.anysearch.com/v1/search` |
 | `brave` | `PLATYPUS_BRAVE_API_KEY` | `PLATYPUS_BRAVE_BASE_URL` | `https://api.search.brave.com` | `GET {base}/res/v1/web/search` |
 | `doubao` | `PLATYPUS_DOUBAO_API_KEY` | 无 | `https://open.feedcoopapi.com` | `POST https://open.feedcoopapi.com/search_api/global_search` |
+| `epochal` | `PLATYPUS_EPOCHAL_API_KEY` | 无 | `https://api.epochal.com` | `POST https://api.epochal.com/v1/search` |
 | `exa` | `PLATYPUS_EXA_API_KEY` | `PLATYPUS_EXA_BASE_URL` | `https://api.exa.ai` | `POST {base}/search` |
 | `jina`（暂未注册） | `PLATYPUS_JINA_API_KEY` | `PLATYPUS_JINA_BASE_URL` | `https://s.jina.ai` | `GET {base}/search` |
 | `keenable` | `PLATYPUS_KEENABLE_API_KEY` | 无 | `https://api.keenable.ai` | `POST https://api.keenable.ai/v1/search` |
+| `linkup`（备选） | `PLATYPUS_LINKUP_API_KEY` | 无 | `https://api.linkup.so` | `POST https://api.linkup.so/v1/search` |
 | `ollama`（未来将移除，不再适配） | `PLATYPUS_OLLAMA_API_KEY` | `PLATYPUS_OLLAMA_BASE_URL` | `https://ollama.com` | `POST {base}/api/web_search` |
+| `parallel` | `PLATYPUS_PARALLEL_API_KEY` | 无 | `https://api.parallel.ai` | `POST https://api.parallel.ai/v1/search` |
 | `perplexity` | `PLATYPUS_PERPLEXITY_API_KEY` | 无 | `https://api.perplexity.ai` | `POST https://api.perplexity.ai/search` |
 | `tavily` | `PLATYPUS_TAVILY_API_KEY` | `PLATYPUS_TAVILY_BASE_URL` | `https://api.tavily.com` | `POST {base}/search` |
+| `tinyfish`（备选） | `PLATYPUS_TINYFISH_API_KEY` | 无 | `https://api.search.tinyfish.ai` | `GET https://api.search.tinyfish.ai/` |
+| `you` | `PLATYPUS_YOU_API_KEY` | 无 | `https://ydc-index.io` | `POST https://ydc-index.io/v1/search` |
 | `zhihu` | `PLATYPUS_ZHIHU_API_KEY` | 无 | `https://developer.zhihu.com` | `POST https://developer.zhihu.com/v1/chat/completions` |
 
 搜索提供商的 BASE_URL 写服务根地址, 不附加具体请求路径. `exa`, `tavily`, `jina` 追加 `/search`, `brave` 追加 `/res/v1/web/search`, `ollama` 追加 `/api/web_search`. 尾部斜杠会被去掉. `brave`, `ollama` 替换厂商根地址, 其余可配置 BASE_URL 的提供商替换 API 根地址.
