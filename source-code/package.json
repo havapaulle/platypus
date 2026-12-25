@@ -1,0 +1,24 @@
+{
+  "name": "platypus-source",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Platypus skill 的本机维护源码, 不随闭源 skill 发布",
+  "engines": {
+    "node": ">=22.21.0"
+  },
+  "scripts": {
+    "test": "esbuild src/search/search.test.ts --bundle --platform=node --outfile=node_modules/.cache/platypus-search.test.cjs && node node_modules/.cache/platypus-search.test.cjs",
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check src build.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "1.9.4",
+    "@types/node": "24.12.4",
+    "entities": "7.0.0",
+    "esbuild": "0.28.2",
+    "tldts": "7.6.10",
+    "typescript": "5.9.3"
+  }
+}

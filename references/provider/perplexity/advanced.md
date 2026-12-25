@@ -1,0 +1,20 @@
+# Perplexity Search API
+
+官方文档: https://docs.perplexity.ai/api-reference/search-post.md
+文档索引: https://docs.perplexity.ai/llms.txt
+
+固定端点为 `POST https://api.perplexity.ai/search`, 请求头 `Content-Type: application/json` 和 `Authorization: Bearer <PLATYPUS_PERPLEXITY_API_KEY>`. 这是 Search API, 直接调用, 不经过 OpenRouter; 与 Agent API 是不同接口, 响应结构不同, 本渠道不接入 Agent API.
+
+## 请求
+
+`query` 必填, 其余字段可选, 未指定的字段不补默认值, 由上游使用其默认值 (`max_results` 默认 10, `search_type` 默认 `web`). CLI 选项使用上游字段名; 数组参数传 JSON 字符串.
+
+客户端校验: `max_results` 为 1-50 整数, 且大于 20 时必须 `search_type=people`; `search_type` 限 `web`/`fast`/`people`; `country` 为 2 位字母; `search_language_filter` 每项为 2 位语言代码, 最多 20 项; `search_domain_filter` 每项不超过 253 字符, 最多 20 项; 四个日期过滤为 MM/DD/YYYY 字符串; `search_recency_filter` 限 `hour`/`day`/`week`/`month`/`year`.
+
+## 响应与错误
+
+成功响应为 `results[]` 数组, 每条含 `title`, `url`, `snippet`, 可选 `date` 和 `last_updated`; 顶层含 `id` 和可选 `server_time`. adapter 保留原始 JSON, 不统一结果结构.
+
+HTTP 422 为请求校验错误, 响应为 FastAPI 风格的 `detail[]`; 沿用公共请求处理, stderr 输出状态与上游响应正文. 该接口错误正文不含凭据. 上游不自动重试, 超时沿用 provider 调度层, 默认 30 秒, 可由 `--provider-timeout` 覆盖.
+
+本轮真实凭据验证覆盖 `web` 搜索与 `search_recency_filter`; `people`, `fast`, 域名过滤和 422 分支未实际触发, 不写成已经验证.
