@@ -1,10 +1,27 @@
-# Brave 常用参数
+# Brave 常用参数（v2 统一入口）
 
-- `--query "关键词"`: 搜索词, 映射为上游 `q`.
-- `--count 5`: 网页结果数量.
-- `--country US`: 国家代码, `US` (美国) 或 `CN` (中国).
-- `--search_lang en`: 搜索语言偏好, `en` (英语) 或 `zh-hans` (简体中文). 迁移前文档记录真实 API 接受这两个值, `zh` 与 `zh-cn` 返回 HTTP 422. 返回条目仍可能混入其他语言, 不是严格过滤.
-- `--freshness pw`: 时间范围, `pd` (近 1 天), `pw` (近 7 天), `pm` (近 31 天), `py` (近 365 天). 迁移前文档记录真实 API 测试中 `pw` 返回近期结果, 自定义区间 `2018-01-01to2018-12-31` 返回该年结果.
-- `--result_filter web`: 结果类型, 常用 `web` (网页), `news` (新闻); 多类型用逗号分隔.
+`{skill_path}` 为 `SKILL.md` 所在目录。配置 `PLATYPUS_BRAVE_API_KEY`（可选 `PLATYPUS_BRAVE_BASE_URL`）。使用统一入口 `--provider brave --search "..."`，响应为统一 JSON v2（RRF 默认系数 1.0）。
 
-调用使用 `node {skill_path}/scripts/platypus.js search brave`, 后接上述参数. `{skill_path}` 是 `SKILL.md` 所在根目录. 上述历史 API 记录不代表新单文件 CJS 入口已完成验证.
+```bash
+node {skill_path}/scripts/platypus.js --env {skill_path}/.env \
+  --provider brave --search "Node.js release" --limit 5 \
+  --brave.country US --brave.search_lang en
+```
+
+## 公共交集参数（替代原裸字段）
+
+- `--search "关键词"`: 搜索词，映射为上游 `q`（原 `--query`）。
+- `--limit 5`: 最终结果条数 1–50（替代原 `--count`；禁止传 `--brave.count`）。
+- `--after` / `--before` / `--between`: 闭区间日期，映射为 `freshness=YYYY-MM-DDtoYYYY-MM-DD`（替代原 `--freshness`；禁止传 `--brave.freshness`）。
+- `--include_domains`: 长度允许时下推为 `site:` 查询并本地复核。
+
+## Brave 专属参数（`--brave.<字段>`）
+
+- `--brave.country <2位国家代码>` [单家/多渠道]: 如 `US`、`CN`。
+- `--brave.search_lang <语言代码>` [单家/多渠道]: 如 `en`、`zh-hans`（注意上游拒绝 `zh`/`zh-cn`）。
+- `--brave.ui_lang <语言代码>` [单家/多渠道]: 界面语言代码。
+- `--brave.safesearch <off|moderate|strict>` [单家/多渠道]: 安全搜索过滤。
+- `--brave.result_filter <web|news>` [仅单家] 默认 `web`: 结果区块类型，单家可切换 `news`（暂不支持多类型逗号混写）。
+- `--brave.offset <0-9>` [仅单家]: 分页偏移量。
+
+查看实时帮助：`node {skill_path}/scripts/platypus.js --provider brave --help`。

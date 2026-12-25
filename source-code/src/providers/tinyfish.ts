@@ -1,106 +1,214 @@
-import { CLI_COMMAND } from '../command.js';
-import { getQuery, parseOptions, requireKey } from './arguments.js';
-import { fetchStrictJson, safeRequestId } from './safe-http.js';
-import type { BuildRequest, SearchProvider } from './types.js';
+import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
+import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import {
+  type Json,
+  type JsonObject,
+  type OptionSpec,
+  PreflightError,
+  type ProviderExtra,
+  type WebProviderDescriptor,
+} from '../search/types.js';
+import { asText, buildHeaders, extractResultsArray, requireApiKey } from './helpers.js';
 
-const STRING_OPTIONS = [
-  'language',
-  'location',
-  'after_date',
-  'before_date',
-  'domain_type',
-  'purpose',
+const OPTIONS: readonly OptionSpec[] = [
+  {
+    flag: 'language',
+    path: ['language'],
+    kind: 'text',
+    scopes: ['single', 'named'],
+    help: '语言代码（如 zh, en）',
+  },
+  {
+    flag: 'location',
+    path: ['location'],
+    kind: 'text',
+    scopes: ['single', 'named'],
+    help: '地区代码（如 CN, US）',
+  },
+  {
+    flag: 'page',
+    path: ['page'],
+    kind: 'int',
+    min: 0,
+    max: 10,
+    scopes: ['single'],
+    help: '页码 (0-10)',
+  },
+  {
+    flag: 'domain_type',
+    path: ['domain_type'],
+    kind: 'enum',
+    choices: ['news', 'research_paper'],
+    scopes: ['single'],
+    help: '垂直类型（research_paper 不能与公共日期同用）',
+  },
+  {
+    flag: 'recency_minutes',
+    path: ['recency_minutes'],
+    kind: 'int',
+    min: 1,
+    scopes: ['single'],
+    help: '最近分钟数（不能与公共日期同用）',
+  },
+  {
+    flag: 'purpose',
+    path: ['purpose'],
+    kind: 'text',
+    scopes: ['single'],
+    help: '检索目的说明',
+  },
 ];
 
-function serializeParam(value: unknown): string {
-  if (Array.isArray(value)) return value.map((item) => String(item)).join(',');
-  return typeof value === 'string' ? value : JSON.stringify(value);
+const PROTECTED_PATHS = [
+  'query',
+  'include_domains',
+  'exclude_domains',
+  'after_date',
+  'before_date',
+] as const;
+
+export type TinyFishExtra = ProviderExtra<
+  'tinyfish',
+  {
+    readonly language?: string;
+    readonly location?: string;
+    readonly page?: number;
+    readonly domain_type?: string;
+    readonly recency_minutes?: number;
+    readonly purpose?: string;
+  }
+>;
+
+export interface TinyFishParams extends JsonObject {
+  readonly query: string;
+  readonly language?: string;
+  readonly location?: string;
+  readonly page?: number;
+  readonly domain_type?: string;
+  readonly recency_minutes?: number;
+  readonly purpose?: string;
+  readonly include_domains?: string;
+  readonly exclude_domains?: string;
+  readonly after_date?: string;
+  readonly before_date?: string;
 }
 
-function validateOptions(options: Record<string, unknown>): void {
-  const query = options.query;
-  if (typeof query !== 'string' || !query.trim() || Array.from(query).length > 2000) {
-    throw new Error('--query 必须为 1-2000 字符的非空字符串');
-  }
-  const page = options.page;
-  if (
-    page !== undefined &&
-    (typeof page !== 'number' || !Number.isInteger(page) || page < 0 || page > 10)
-  ) {
-    throw new Error('--page 必须为 0-10 的整数');
-  }
-  if (
-    options.recency_minutes !== undefined &&
-    (options.after_date !== undefined || options.before_date !== undefined)
-  ) {
-    throw new Error('--recency_minutes 不能与 --after_date / --before_date 同用');
-  }
-  if (
-    options.domain_type === 'research_paper' &&
-    (options.after_date !== undefined || options.before_date !== undefined)
-  ) {
-    throw new Error('--domain_type research_paper 不支持 --after_date / --before_date');
-  }
-}
+export const tinyfishDescriptor: WebProviderDescriptor<'tinyfish', TinyFishExtra, TinyFishParams> =
+  {
+    name: 'tinyfish',
+    kind: 'web',
+    listOrder: 10,
+    fusionOrder: 9,
+    requiredConfig: ['PLATYPUS_TINYFISH_API_KEY'],
+    options: OPTIONS,
+    protectedPaths: PROTECTED_PATHS,
+    summary: 'TinyFish TinySearch (GET /)',
+    web: {
+      capabilities: {
+        coefficient: 0.5,
+        transport: 'GET',
+        count: 'local',
+        dates: 'bounds',
+        include: 'csv',
+        exclude: 'csv',
+        pathPush: false,
+        responseKinds: ['results'],
+        requestId: 'safe',
+      },
+      decode(tokens, scope) {
+        return decodeScopedArgs<'tinyfish', TinyFishExtra>(
+          'tinyfish',
+          OPTIONS,
+          PROTECTED_PATHS,
+          tokens,
+          scope,
+        );
+      },
+      plan(common, extra, coefficient) {
+        const hasDates = Boolean(common.dates.lower || common.dates.upper);
+        if (hasDates && extra.recency_minutes !== undefined) {
+          throw new PreflightError('--tinyfish.recency_minutes 不能与公共日期参数同用');
+        }
+        if (hasDates && extra.domain_type === 'research_paper') {
+          throw new PreflightError('--tinyfish.domain_type research_paper 不支持公共日期参数');
+        }
+        const time: Record<string, string> = {};
+        if (common.dates.lower) time.after_date = common.dates.lower;
+        if (common.dates.upper) time.before_date = common.dates.upper;
 
-export const tinyfishRequest: BuildRequest = (options, getConfig, signal) => {
-  const apiKey = requireKey(getConfig, 'PLATYPUS_TINYFISH_API_KEY');
-  let headers: Headers;
-  try {
-    headers = new Headers({
-      Accept: 'application/json',
-      'X-API-Key': apiKey,
-    });
-  } catch {
-    throw new Error('PLATYPUS_TINYFISH_API_KEY 不是有效的鉴权值');
-  }
-  const url = new URL('https://api.search.tinyfish.ai/');
-  for (const [name, value] of Object.entries(options)) {
-    if (value !== undefined && value !== null) {
-      url.searchParams.set(name, serializeParam(value));
-    }
-  }
-  return [
-    url.toString(),
-    {
-      method: 'GET',
-      headers,
-      signal,
+        const count = computeCandidateCount(common, false);
+        const domains = common.domains.site ? [common.domains.site.host] : common.domains.include;
+        const generated: Record<string, Json> = {
+          ...time,
+          query: common.query,
+        };
+        const includeCsv = domains.join(',');
+        const excludeCsv = common.domains.exclude.join(',');
+        if (includeCsv.length + excludeCsv.length <= 1000) {
+          if (includeCsv) generated.include_domains = includeCsv;
+          if (excludeCsv) generated.exclude_domains = excludeCsv;
+        }
+
+        const params = mergeProviderParams(
+          'tinyfish',
+          OPTIONS,
+          {},
+          generated,
+          extra,
+        ) as TinyFishParams;
+        return {
+          ready: true,
+          plan: {
+            provider: 'tinyfish',
+            params,
+            count,
+            coefficient,
+            time,
+            dateCheck: 'none',
+            filters: common,
+            responseKind: 'results',
+          },
+        };
+      },
+      buildRequest(plan, ctx) {
+        const apiKey = requireApiKey(ctx.getConfig, 'PLATYPUS_TINYFISH_API_KEY');
+        const headers = buildHeaders(
+          { Accept: 'application/json', 'X-API-Key': apiKey },
+          'PLATYPUS_TINYFISH_API_KEY',
+        );
+        const url = new URL('https://api.search.tinyfish.ai/');
+        for (const [name, value] of Object.entries(plan.params)) {
+          if (value !== undefined && value !== null) {
+            url.searchParams.set(
+              name,
+              Array.isArray(value)
+                ? value.map((item) => String(item)).join(',')
+                : typeof value === 'string'
+                  ? value
+                  : JSON.stringify(value),
+            );
+          }
+        }
+        return [
+          url.toString(),
+          {
+            method: 'GET',
+            headers,
+            signal: ctx.signal,
+          },
+        ];
+      },
+      extractRows(raw) {
+        return extractResultsArray(raw.body, raw.safeRequestId);
+      },
+      mapHit(row, maxChars) {
+        const { snippet, truncated } = truncateSnippet(asText(row.snippet), maxChars);
+        return {
+          title: display(asText(row.title)) || null,
+          snippet,
+          truncated,
+          published_at: asText(row.date) || null,
+        };
+      },
     },
-  ];
-};
-
-export const tinyfish: SearchProvider = {
-  help: `${CLI_COMMAND} search tinyfish --query <文本> [--language zh] [--location CN] [--page 0] [--include_domains example.com,docs.org] [--exclude_domains spam.com] [--after_date 2026-01-01] [--before_date 2026-01-31] [--domain_type news|research_paper]\n调用 TinyFish TinySearch API (GET https://api.search.tinyfish.ai/). 备选渠道, 无条数参数(每页约 10 条). 错误不输出上游错误正文.`,
-  async run(args, getConfig, signal) {
-    const options = parseOptions(args, 'query', STRING_OPTIONS);
-    validateOptions(options);
-    const query = getQuery(options);
-    const request = tinyfishRequest(options, getConfig, signal);
-    const { rawResponse, value, requestId } = await fetchStrictJson('TinyFish', request, signal);
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw new Error(
-        requestId
-          ? `TinyFish 响应缺少有效搜索结果; request_id=${requestId}`
-          : 'TinyFish 响应缺少有效搜索结果',
-      );
-    }
-    const root = value as Record<string, unknown>;
-    if (root.error) {
-      const reqId = safeRequestId(root.request_id) ?? requestId;
-      throw new Error(
-        reqId
-          ? `TinyFish 上游业务错误 (HTTP 200); request_id=${reqId}`
-          : 'TinyFish 上游业务错误 (HTTP 200)',
-      );
-    }
-    if (!Array.isArray(root.results)) {
-      throw new Error(
-        requestId
-          ? `TinyFish 响应缺少有效搜索结果; request_id=${requestId}`
-          : 'TinyFish 响应缺少有效搜索结果',
-      );
-    }
-    return { query, rawResponse };
-  },
-};
+  };

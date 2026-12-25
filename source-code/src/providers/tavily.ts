@@ -1,29 +1,242 @@
-import { CLI_COMMAND } from '../command.js';
-import { getQuery, parseOptions, requireKey } from './arguments.js';
-import { endpoint, requestJson } from './request.js';
-import type { BuildRequest, SearchProvider } from './types.js';
+import { shiftDay } from '../search/date.js';
+import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
+import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import {
+  type Json,
+  type JsonObject,
+  type OptionSpec,
+  PreflightError,
+  type ProviderExtra,
+  type WebProviderDescriptor,
+} from '../search/types.js';
+import {
+  asText,
+  buildHeaders,
+  endpointUrl,
+  extractResultsArray,
+  requireApiKey,
+} from './helpers.js';
 
-export const tavilyRequest: BuildRequest = (body, getConfig, signal) => {
-  return [
-    endpoint(getConfig('PLATYPUS_TAVILY_BASE_URL'), 'https://api.tavily.com'),
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${requireKey(getConfig, 'PLATYPUS_TAVILY_API_KEY')}`,
-      },
-      body: JSON.stringify(body),
-      signal,
+const OPTIONS: readonly OptionSpec[] = [
+  {
+    flag: 'search_depth',
+    path: ['search_depth'],
+    kind: 'enum',
+    choices: ['basic', 'advanced'],
+    scopes: ['single'],
+    help: '检索深度（advanced 消耗双倍额度，仅单家可用）',
+    defaultHint: 'basic',
+  },
+  {
+    flag: 'topic',
+    path: ['topic'],
+    kind: 'enum',
+    choices: ['general', 'news', 'finance'],
+    scopes: ['single', 'named'],
+    help: '检索主题',
+    defaultHint: 'general',
+  },
+  {
+    flag: 'days',
+    path: ['days'],
+    kind: 'int',
+    min: 1,
+    scopes: ['single'],
+    help: '仅 news 主题有效的最近天数（不能与公共日期混用）',
+  },
+  {
+    flag: 'time_range',
+    path: ['time_range'],
+    kind: 'enum',
+    choices: ['day', 'week', 'month', 'year', 'd', 'w', 'm', 'y'],
+    scopes: ['single'],
+    help: '相对时间范围（不能与公共日期混用）',
+  },
+  {
+    flag: 'country',
+    path: ['country'],
+    kind: 'text',
+    scopes: ['single', 'named'],
+    help: '国家/地区优先',
+  },
+  {
+    flag: 'include_raw_content',
+    path: ['include_raw_content'],
+    kind: 'bool',
+    scopes: ['single'],
+    help: '是否返回原始网页内容',
+  },
+];
+
+const PROTECTED_PATHS = [
+  'query',
+  'max_results',
+  'include_domains',
+  'exclude_domains',
+  'start_date',
+  'end_date',
+  'filter_by_published_date',
+] as const;
+
+export type TavilyExtra = ProviderExtra<
+  'tavily',
+  {
+    readonly search_depth?: string;
+    readonly topic?: string;
+    readonly days?: number;
+    readonly time_range?: string;
+    readonly country?: string;
+    readonly include_raw_content?: boolean;
+  }
+>;
+
+export interface TavilyParams extends JsonObject {
+  readonly query: string;
+  readonly max_results: number;
+  readonly search_depth?: string;
+  readonly topic?: string;
+  readonly days?: number;
+  readonly time_range?: string;
+  readonly country?: string;
+  readonly include_raw_content?: boolean;
+  readonly include_domains?: readonly string[];
+  readonly start_date?: string;
+  readonly end_date?: string;
+  readonly filter_by_published_date?: boolean;
+}
+
+export const tavilyDescriptor: WebProviderDescriptor<'tavily', TavilyExtra, TavilyParams> = {
+  name: 'tavily',
+  kind: 'web',
+  listOrder: 9,
+  fusionOrder: 6,
+  requiredConfig: ['PLATYPUS_TAVILY_API_KEY'],
+  options: OPTIONS,
+  protectedPaths: PROTECTED_PATHS,
+  summary: 'Tavily Search API (POST /search)',
+  web: {
+    capabilities: {
+      coefficient: 1.0,
+      transport: 'POST',
+      count: 'mapped',
+      dates: 'bounds',
+      include: 'many',
+      exclude: 'local',
+      pathPush: false,
+      responseKinds: ['results'],
+      requestId: 'safe',
     },
-  ];
-};
+    decode(tokens, scope) {
+      const extra = decodeScopedArgs<'tavily', TavilyExtra>(
+        'tavily',
+        OPTIONS,
+        PROTECTED_PATHS,
+        tokens,
+        scope,
+      );
+      if (extra.days !== undefined && extra.topic !== 'news') {
+        throw new PreflightError('--tavily.days 仅在 --tavily.topic news 时有效');
+      }
+      return extra;
+    },
+    plan(common, extra, coefficient) {
+      if (
+        (extra.days !== undefined || extra.time_range !== undefined) &&
+        (common.dates.lower || common.dates.upper)
+      ) {
+        throw new PreflightError('--tavily.days / --tavily.time_range 不能与公共日期参数混用');
+      }
+      const time: Record<string, string | boolean> = {};
+      if (common.dates.lower || common.dates.upper) {
+        if (common.dates.lower) {
+          const exclusiveLower = shiftDay(common.dates.lower, -1);
+          if (!exclusiveLower) {
+            return {
+              ready: false,
+              issue: {
+                kind: 'unsupportedRange',
+                skipReason: 'date_range_unrepresentable',
+                reason: 'Tavily 起始日期无法转换为前一日排他下界',
+              },
+            };
+          }
+          time.start_date = exclusiveLower;
+        }
+        if (common.dates.upper) {
+          const exclusiveUpper = shiftDay(common.dates.upper, 1);
+          if (!exclusiveUpper) {
+            return {
+              ready: false,
+              issue: {
+                kind: 'unsupportedRange',
+                skipReason: 'date_range_unrepresentable',
+                reason: 'Tavily 结束日期无法转换为次日排他上界',
+              },
+            };
+          }
+          time.end_date = exclusiveUpper;
+        }
+        time.filter_by_published_date = true;
+      }
 
-export const tavily: SearchProvider = {
-  help: `${CLI_COMMAND} search tavily --query <文本> [--max_results 5] [--search_depth advanced] [--include_domains \'["example.com"]\']\n其他选项以 Tavily /search 的 JSON 字段名传入, 数组和对象使用 JSON 字符串。`,
-  async run(args, getConfig, signal) {
-    const body = parseOptions(args);
-    const query = getQuery(body);
-    const rawResponse = await requestJson(...tavilyRequest(body, getConfig, signal));
-    return { query, rawResponse };
+      const count = computeCandidateCount(common, false);
+      const domains = common.domains.site ? [common.domains.site.host] : common.domains.include;
+      const defaults: JsonObject = { search_depth: 'basic' };
+      const generated: Record<string, Json> = {
+        ...time,
+        query: common.query,
+        max_results: count,
+      };
+      if (domains.length) generated.include_domains = [...domains];
+
+      const params = mergeProviderParams(
+        'tavily',
+        OPTIONS,
+        defaults,
+        generated,
+        extra,
+      ) as TavilyParams;
+      return {
+        ready: true,
+        plan: {
+          provider: 'tavily',
+          params,
+          count,
+          coefficient,
+          time,
+          dateCheck: 'none',
+          filters: common,
+          responseKind: 'results',
+        },
+      };
+    },
+    buildRequest(plan, ctx) {
+      const apiKey = requireApiKey(ctx.getConfig, 'PLATYPUS_TAVILY_API_KEY');
+      const headers = buildHeaders(
+        { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        'PLATYPUS_TAVILY_API_KEY',
+      );
+      return [
+        endpointUrl(ctx.getConfig('PLATYPUS_TAVILY_BASE_URL'), 'https://api.tavily.com'),
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(plan.params),
+          signal: ctx.signal,
+        },
+      ];
+    },
+    extractRows(raw) {
+      return extractResultsArray(raw.body, raw.safeRequestId);
+    },
+    mapHit(row, maxChars) {
+      const { snippet, truncated } = truncateSnippet(asText(row.content), maxChars);
+      return {
+        title: display(asText(row.title)) || null,
+        snippet,
+        truncated,
+        published_at: asText(row.published_date) || null,
+      };
+    },
   },
 };

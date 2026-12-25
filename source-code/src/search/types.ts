@@ -1,0 +1,358 @@
+import type { GetConfig } from '../config.js';
+import type { SPECIAL_DESCRIPTORS, WEB_DESCRIPTORS } from '../providers/registry.js';
+
+export type Day = string;
+
+export type Json = null | boolean | number | string | readonly Json[] | JsonObject;
+
+export type JsonObject = { readonly [field: string]: Json | undefined };
+
+export type WebId = (typeof WEB_DESCRIPTORS)[number]['name'];
+
+export type SpecialId = (typeof SPECIAL_DESCRIPTORS)[number]['name'];
+
+export type RegisteredId = WebId | SpecialId;
+
+export type DateWindowVO = Readonly<{
+  source: 'none' | 'bounds' | 'between';
+  lower?: Day;
+  upper?: Day;
+  today: Day;
+}>;
+
+export type DomainFilterVO = Readonly<{
+  include: readonly string[];
+  exclude: readonly string[];
+  site?: Readonly<{ host: string; path: string }>;
+}>;
+
+export type Selection =
+  | Readonly<{ mode: 'single'; names: readonly [WebId] }>
+  | Readonly<{
+      mode: 'fusion';
+      origin: 'all' | 'named';
+      names: readonly WebId[];
+      coefficients: ReadonlyMap<WebId, number>;
+    }>;
+
+export type CommonDTO = Readonly<{
+  query: string;
+  limit: number;
+  snippetMaxChars: number;
+  maxPerHost?: number;
+  titleContains?: string;
+  urlContains?: string;
+  domains: DomainFilterVO;
+  dates: DateWindowVO;
+}>;
+
+export type CliArgument = Readonly<{
+  path: string;
+  raw: string | undefined;
+  position: number;
+}>;
+
+export type AIRequestDTO = Readonly<{
+  enabled: boolean;
+  prompt?: string;
+  timeoutRaw?: string;
+}>;
+
+export type SearchRequestDTO = Readonly<{
+  selection: Selection;
+  common: CommonDTO;
+  scoped: ReadonlyMap<WebId, readonly CliArgument[]>;
+  providerTimeoutMs: number;
+  ai: AIRequestDTO;
+}>;
+
+export type OptionKind = 'text' | 'int' | 'number' | 'bool' | 'enum' | 'day';
+export type OptionScope = 'single' | 'named';
+
+export interface OptionSpec {
+  readonly flag: string;
+  readonly path: readonly string[];
+  readonly kind: OptionKind;
+  readonly many?: boolean;
+  readonly switch?: boolean;
+  readonly choices?: readonly string[];
+  readonly min?: number;
+  readonly max?: number;
+  readonly maxItems?: number;
+  readonly maxLength?: number;
+  readonly pattern?: RegExp;
+  readonly patternHint?: string;
+  readonly scopes: readonly OptionScope[];
+  readonly excludes?: readonly string[];
+  readonly help: string;
+  readonly defaultHint?: string;
+}
+
+export interface Capabilities {
+  readonly coefficient: number;
+  readonly transport: 'GET' | 'POST';
+  readonly count: 'mapped' | 'local';
+  readonly dates: 'bounds' | 'sentinel' | 'lowerOnly' | 'pairOnly' | 'strictPair' | 'local';
+  readonly include: 'none' | 'one' | 'many' | 'siteQuery' | 'csv';
+  readonly exclude: 'local' | 'push' | 'exclusive' | 'csv';
+  readonly pathPush: boolean;
+  readonly responseKinds: readonly string[];
+  readonly requestId: 'safe' | 'alwaysSafe';
+}
+
+export type AuditTime = null | 'local' | Readonly<Record<string, string | boolean>>;
+
+export type DateCheckMode = 'none' | 'utcDay' | 'calendarDay' | 'exactDay';
+
+declare const PROVIDER_EXTRA_BRAND: unique symbol;
+
+export type ProviderExtra<
+  Name extends string,
+  Fields extends JsonObject = JsonObject,
+> = Readonly<Fields> & {
+  readonly [PROVIDER_EXTRA_BRAND]: (name: Name) => Name;
+};
+
+export interface ProviderPlan<Name extends string = WebId, P extends JsonObject = JsonObject> {
+  readonly provider: Name;
+  readonly params: P;
+  readonly count: number;
+  readonly coefficient: number;
+  readonly time: AuditTime;
+  readonly dateCheck: DateCheckMode;
+  readonly filters: CommonDTO;
+  readonly responseKind: string;
+}
+
+export interface RawResponseVO {
+  readonly status: number;
+  readonly safeRequestId?: string;
+  readonly body: unknown;
+}
+
+export interface PlanningIssue {
+  readonly kind: 'input' | 'unsupportedRange' | 'plan';
+  readonly skipReason?: SkipReason;
+  readonly field?: string;
+  readonly reason: string;
+}
+
+export type PlanResult<Name extends string = WebId, P extends JsonObject = JsonObject> =
+  | Readonly<{ ready: true; plan: ProviderPlan<Name, P> }>
+  | Readonly<{ ready: false; issue: PlanningIssue }>;
+
+export interface TransportContext {
+  readonly getConfig: GetConfig;
+  readonly signal: AbortSignal;
+  readonly fetch: typeof globalThis.fetch;
+}
+
+export interface HitFields {
+  readonly title: string | null;
+  readonly snippet: string | null;
+  readonly truncated: boolean;
+  readonly published_at: string | null;
+}
+
+export interface NormalizedHitVO extends HitFields {
+  readonly url: string;
+}
+
+export interface VoteVO {
+  readonly canonicalUrl: string;
+  readonly host: string;
+  readonly hit: NormalizedHitVO;
+  readonly provider: WebId;
+  readonly source_rank: number;
+  readonly contribution: number;
+}
+
+export interface ResultVO extends NormalizedHitVO {
+  readonly rank: number;
+  readonly score: number | null;
+  readonly providers: readonly WebId[];
+  readonly source_ranks: Partial<Record<WebId, number>>;
+  readonly cleaned_snippet?: string;
+}
+
+export type FailureKind =
+  | 'request_error'
+  | 'network_error'
+  | 'timeout'
+  | 'http_error'
+  | 'invalid_json'
+  | 'upstream_error'
+  | 'invalid_response';
+
+export interface FailureVO {
+  readonly provider: WebId;
+  readonly kind: FailureKind;
+  readonly http_status: number | null;
+  readonly reason: string;
+}
+
+export type SkipReason =
+  | 'not_configured'
+  | 'brave_date_range'
+  | 'linkup_date_range'
+  | 'date_range_unrepresentable'
+  | 'plan_failed';
+
+export interface SkipVO {
+  readonly provider: WebId;
+  readonly reason: SkipReason;
+}
+
+export interface Stats {
+  readonly requested: number;
+  readonly received: number;
+  readonly filtered: number;
+  readonly dropped_by_reason: Readonly<Record<string, number>>;
+  readonly duplicates: number;
+  readonly accepted: number;
+  readonly elapsed_ms: number;
+  readonly http_status: number | null;
+  readonly coefficient: number;
+  readonly time: AuditTime;
+}
+
+export interface MutableStats {
+  requested: number;
+  received: number;
+  filtered: number;
+  dropped_by_reason: Record<string, number>;
+  duplicates: number;
+  accepted: number;
+  elapsed_ms: number;
+  http_status: number | null;
+  coefficient: number;
+  time: AuditTime;
+}
+
+export type ExecutedVO =
+  | Readonly<{ status: 'ok'; provider: WebId; votes: readonly VoteVO[]; stats: Stats }>
+  | Readonly<{ status: 'failed'; provider: WebId; failure: FailureVO; stats: Stats }>;
+
+export type OutcomeVO =
+  | ExecutedVO
+  | Readonly<{ status: 'skipped'; provider: WebId; skip: SkipVO; stats: Stats }>;
+
+export interface ProviderStatsVO extends Stats {
+  readonly status: OutcomeVO['status'];
+  readonly reason: string | null;
+}
+
+export type AIStatusKind = 'disabled' | 'skipped' | 'ok' | 'failed';
+
+export interface AIStatusVO {
+  readonly status: AIStatusKind;
+  readonly reason: string | null;
+}
+
+export interface UnifiedResponseDTO {
+  readonly schema_version: 2;
+  readonly mode: 'single' | 'fusion';
+  readonly ok: boolean;
+  readonly successful_providers: readonly WebId[];
+  readonly failures: readonly FailureVO[];
+  readonly skipped: readonly SkipVO[];
+  readonly providers: Partial<Record<WebId, ProviderStatsVO>>;
+  readonly limit: number;
+  readonly unique_candidates: number;
+  readonly results: readonly ResultVO[];
+  readonly shortfall: number;
+  readonly shortfall_reason: string | null;
+  readonly ai: AIStatusVO;
+  readonly ai_error_log: string | null;
+}
+
+export interface WebAdapter<
+  Name extends string = WebId,
+  E = ProviderExtra<Name, JsonObject>,
+  P extends JsonObject = JsonObject,
+> {
+  readonly capabilities: Capabilities;
+  decode(tokens: readonly CliArgument[], scope: 'single' | 'named' | 'all'): E;
+  plan(common: CommonDTO, extra: E, coefficient: number): PlanResult<Name, P>;
+  buildRequest(plan: ProviderPlan<Name, P>, ctx: TransportContext): [string, RequestInit];
+  extractRows(raw: RawResponseVO, plan: ProviderPlan<Name, P>): readonly unknown[];
+  mapHit(row: Readonly<Record<string, unknown>>, maxChars: number): HitFields;
+}
+
+export interface WebProviderDescriptor<
+  Name extends string = WebId,
+  E = ProviderExtra<Name, JsonObject>,
+  P extends JsonObject = JsonObject,
+> {
+  readonly name: Name;
+  readonly kind: 'web';
+  readonly listOrder: number;
+  readonly fusionOrder: number;
+  readonly requiredConfig: readonly string[];
+  readonly options: readonly OptionSpec[];
+  readonly protectedPaths: readonly string[];
+  readonly summary: string;
+  readonly web: WebAdapter<Name, E, P>;
+}
+
+export interface SpecialProviderResponse {
+  readonly rawResponse: string;
+  readonly query: string;
+}
+
+export interface SpecialProviderDescriptor<Name extends string = SpecialId> {
+  readonly name: Name;
+  readonly kind: 'special';
+  readonly listOrder: number;
+  readonly requiredConfig: readonly string[];
+  readonly help: string;
+  run(args: string[], getConfig: GetConfig, signal: AbortSignal): Promise<SpecialProviderResponse>;
+  extractCleanableContent(rawResponse: string): string | null;
+}
+
+export type AnyWebProviderDescriptor = (typeof WEB_DESCRIPTORS)[number];
+
+export type WebDescriptorById = {
+  readonly [D in AnyWebProviderDescriptor as D['name']]: D;
+};
+
+export type AnyProviderDescriptor = AnyWebProviderDescriptor | SpecialProviderDescriptor<SpecialId>;
+
+export interface ReadySearch {
+  readonly provider: WebId;
+  search(ctx: TransportContext): Promise<ExecutedVO>;
+}
+
+export interface SearchService {
+  search(
+    req: SearchRequestDTO,
+    getConfig: GetConfig,
+    fetchImpl?: typeof globalThis.fetch,
+  ): Promise<UnifiedResponseDTO>;
+}
+
+export class ResponseError extends Error {
+  readonly kind: 'upstream_error' | 'invalid_response';
+  readonly detail?: string;
+  readonly code?: number;
+  readonly requestId?: string;
+
+  constructor(
+    kind: 'upstream_error' | 'invalid_response',
+    detail?: string,
+    extra?: { code?: number; requestId?: string },
+  ) {
+    super(detail ?? kind);
+    this.kind = kind;
+    this.detail = detail;
+    this.code = extra?.code;
+    this.requestId = extra?.requestId;
+  }
+}
+
+export class PreflightError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PreflightError';
+  }
+}

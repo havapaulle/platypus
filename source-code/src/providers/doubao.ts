@@ -1,7 +1,8 @@
 import { CLI_COMMAND } from '../command.js';
-import { getQuery, parseOptions, requireKey } from './arguments.js';
+import type { SpecialProviderDescriptor } from '../search/types.js';
+import { getQuery, parseOptions } from './arguments.js';
+import { asRecord, requireApiKey } from './helpers.js';
 import { requestJson } from './request.js';
-import type { SearchProvider } from './types.js';
 
 const IMAGE_FILTER_PREFIX = 'ImageFilter.';
 const SUPPORTED_OPTIONS = [
@@ -66,13 +67,17 @@ function failWithResultError(requestId: string, code: unknown, message: unknown)
   return new Error(`豆包搜索错误 ${String(code)}: ${String(message)}; RequestId=${requestId}`);
 }
 
-export const doubao: SearchProvider = {
-  help: `${CLI_COMMAND} search doubao --query <文本> [--DocCount 5] [--EnableWaiting] [--MaxWaitTime 5000] [--ImageFilter.ShortEdgePixelMin 512] [--ImageFilter.ShortEdgePixelMax 2048] [--ImageFilter.AspectRatioMin 1.2] [--ImageFilter.AspectRatioMax 2.0]\n仅接入豆包搜索 Global 版文搜图, SearchType 固定为 image; 不支持文搜文, 图搜图或 ICP 备站过滤. query 为 1-100 字符, 超长由上游截断.`,
+export const doubaoDescriptor: SpecialProviderDescriptor<'doubao'> = {
+  name: 'doubao',
+  kind: 'special',
+  listOrder: 2,
+  requiredConfig: ['PLATYPUS_DOUBAO_API_KEY'],
+  help: `${CLI_COMMAND} search doubao --query <文本> [--DocCount 5] [--EnableWaiting] [--MaxWaitTime 5000] [--ImageFilter.ShortEdgePixelMin 512] [--ImageFilter.ShortEdgePixelMax 2048] [--ImageFilter.AspectRatioMin 1.2] [--ImageFilter.AspectRatioMax 2.0]\n特殊显式渠道（不进入统一网页搜索/all）。仅接入豆包搜索 Global 版文搜图, SearchType 固定为 image; 不支持文搜文, 图搜图或 ICP 备站过滤. query 为 1-100 字符, 超长由上游截断.`,
   async run(args, getConfig, signal) {
     const options = parseOptions(args);
     validateOptions(options);
     const query = getQuery(options);
-    const apiKey = requireKey(getConfig, 'PLATYPUS_DOUBAO_API_KEY');
+    const apiKey = requireApiKey(getConfig, 'PLATYPUS_DOUBAO_API_KEY');
     const rawResponse = await requestJson('https://open.feedcoopapi.com/search_api/global_search', {
       method: 'POST',
       headers: {
@@ -97,7 +102,6 @@ export const doubao: SearchProvider = {
       metadata && typeof metadata === 'object' && !Array.isArray(metadata)
         ? String((metadata as Record<string, unknown>).RequestId ?? 'unknown')
         : 'unknown';
-    // 接口层错误放在 ResponseMetadata.Error; 该接口错误正文不含凭据, 可以输出 Code 和 Message 辅助排查。
     if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
       const error = (metadata as Record<string, unknown>).Error;
       if (error && typeof error === 'object' && !Array.isArray(error)) {
@@ -117,5 +121,47 @@ export const doubao: SearchProvider = {
       throw failWithResultError(requestId, fields.ErrorCode, fields.ErrorMsg);
     }
     return { query, rawResponse };
+  },
+  extractCleanableContent(rawResponse) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawResponse);
+    } catch {
+      return null;
+    }
+    const result = asRecord(asRecord(parsed).Result);
+    if (!Array.isArray(result.Documents)) return null;
+    const items: Record<string, unknown>[] = [];
+    for (const rawDoc of result.Documents) {
+      const doc = asRecord(rawDoc);
+      const snippet = doc.Snippet;
+      if (Array.isArray(snippet)) {
+        for (const rawEntry of snippet) {
+          const entry = asRecord(rawEntry);
+          const image = asRecord(entry.Image);
+          const imageUrl = typeof image.ImageUrl === 'string' ? image.ImageUrl.trim() : '';
+          const alt = typeof image.Alt === 'string' ? image.Alt.trim() : '';
+          if (imageUrl || alt) {
+            const projected: Record<string, unknown> = {};
+            if (imageUrl) projected.image_url = imageUrl;
+            if (alt) projected.alt = alt;
+            if (typeof image.Width === 'number') projected.width = image.Width;
+            if (typeof image.Height === 'number') projected.height = image.Height;
+            items.push(projected);
+            continue;
+          }
+          const text =
+            typeof entry.Text === 'string'
+              ? entry.Text.trim()
+              : typeof entry.Content === 'string'
+                ? entry.Content.trim()
+                : '';
+          if (text) items.push({ text });
+        }
+      } else if (typeof snippet === 'string' && snippet.trim()) {
+        items.push({ text: snippet.trim() });
+      }
+    }
+    return items.length > 0 ? JSON.stringify(items) : null;
   },
 };

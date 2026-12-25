@@ -13,8 +13,8 @@
 
 ## 响应与错误
 
-成功响应为 `results[]` 数组, 每条含 `title`, `url`, `snippet`, 可选 `date` 和 `last_updated`; 顶层含 `id` 和可选 `server_time`. adapter 保留原始 JSON, 不统一结果结构.
+成功响应为 `results[]` 数组, 每条含 `title`, `url`, `snippet`, 可选 `date` 和 `last_updated`; 顶层含 `id` 和可选 `server_time`. v2 统一入口将其归一化为统一 JSON v2 结构.
 
-HTTP 422 为请求校验错误, 响应为 FastAPI 风格的 `detail[]`; 沿用公共请求处理, stderr 输出状态与上游响应正文. 该接口错误正文不含凭据. 上游不自动重试, 超时沿用 provider 调度层, 默认 30 秒, 可由 `--provider-timeout` 覆盖.
+HTTP 非 200（含 422 校验错误）在 v2 统一入口直接丢弃响应正文，仅记录脱敏状态与 `request_id`. 上游不自动重试, 超时沿用 provider 调度层, 默认 30 秒, 可由 `--provider-timeout` 覆盖.
 
 本轮真实凭据验证覆盖 `web` 搜索与 `search_recency_filter`; `people`, `fast`, 域名过滤和 422 分支未实际触发, 不写成已经验证.

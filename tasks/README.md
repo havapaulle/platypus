@@ -1,6 +1,6 @@
 # Platypus 任务书归档索引
 
-本目录归档了 Platypus 从交集模型设计、实现复核、渠道评估到新渠道接入与文档整理全过程的全部 24 份任务书（均按 2026-12-25 演进顺序分组）。
+本目录归档了 Platypus 从交集模型设计、实现复核、渠道评估、新渠道接入、文档整理到 v2 涅槃重构全过程的全部 25 份任务书（均按 2026-12-25 演进顺序分组）。
 
 > **报告链接说明**：本机产出报告统一存放于调研目录 `~/workspace/platypus-analysis/`，下表链接使用本机可达的相对路径 `../../platypus-analysis/<文件名>`。同步至公开镜像仓库（如 `docs/research/`）时，须在同步阶段将报告路径转换为镜像内目标路径（如 `../docs/research/<文件名>`）并复查链接可达性。
 
@@ -64,3 +64,10 @@
 |---|---|---|---|
 | 2026-12-25 15:46 | [task-agy-docs.md](task-agy-docs.md) | 归档历史任务书至 `tasks/`，编写项目级 `detail.md`（金标准、代码结构、时序图、架构优化方向）并同步文档入口。 | [report-agy-docs.md](../../platypus-analysis/report-agy-docs.md) |
 | 2026-12-25 15:46 | [task-astra-review-docs.md](task-astra-review-docs.md) | 复核本轮文档整理产物（`tasks/`、`detail.md`、`SKILL.md` 与 `report-agy-docs.md`）的完整性与准确性。 | [report-astra-review-docs.md](../../platypus-analysis/report-astra-review-docs.md) |
+
+
+## 8. v2 涅槃重构
+
+| 时间 | 任务书 | 目的 | 产出报告（本机 `../../platypus-analysis/`） |
+|---|---|---|---|
+| 2026-12-25 18:40 | [task-agy-refactor.md](task-agy-refactor.md) | 按设计文档 `design.md` 与用户最终决策 D1–D6 实施 v2 涅槃重构（删 ollama/jina 与优先级、闭区间日期、强制 `--provider`、专属参数融合、v2 三态响应、RRF 后 AI 清洗与 `ai_error_log`）。 | [report-agy-refactor.md](../../platypus-analysis/report-agy-refactor.md) |

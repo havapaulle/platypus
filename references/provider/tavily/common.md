@@ -1,12 +1,27 @@
-# Tavily 常用参数
+# Tavily 常用参数（v2 统一入口）
 
-- `--query "关键词"`: 搜索词.
-- `--max_results 5`: 结果数量.
-- `--topic news`: 搜索类别, 也可用 `general` 或 `finance`.
-- `--time_range week`: 时间范围, `day`, `week`, `month`, `year`. 迁移前文档记录与 `--topic news` 一起实测返回近期新闻结果, 不代表新入口已完成验证.
-- `--start_date 2026-01-01`: 此日期之后的结果, 格式为 YYYY-MM-DD.
-- `--end_date 2020-12-31`: 此日期之前的结果, 格式为 YYYY-MM-DD.
-- `--search_depth advanced`: 检索深度, 常用 `basic` (默认), `advanced` (更深入, 可能增加延迟与费用).
-- `--country "united states"`: 地区偏好, `"united states"` (美国) 或 `china` (中国); 仅适用于 `--topic general`, 不是严格过滤.
-- `--include_raw_content true`: 返回页面正文.
+`{skill_path}` 为 `SKILL.md` 所在目录。配置 `PLATYPUS_TAVILY_API_KEY`（可选 `PLATYPUS_TAVILY_BASE_URL`）。使用统一入口 `--provider tavily --search "..."`，响应为统一 JSON v2（RRF 默认系数 1.0）。
 
+```bash
+node {skill_path}/scripts/platypus.js --env {skill_path}/.env \
+  --provider tavily --search "Node.js 22 LTS" --limit 5 \
+  --tavily.topic news --tavily.days 7
+```
+
+## 公共交集参数（替代原裸字段）
+
+- `--search "关键词"`: 搜索词（原 `--query`）。
+- `--limit 5`: 最终结果条数 1–50（替代原 `--max_results`；禁止传 `--tavily.max_results`）。
+- `--after` / `--before` / `--between`: 闭区间日期，自动派生排他 `start_date`/`end_date` 并开启 `filter_by_published_date=true`（替代原 `--start_date`/`--end_date`）。
+- `--include_domains` / `--exclude_domains`: 域名筛选（包含域名下推 `include_domains`，排除本地复核）。
+
+## Tavily 专属参数（`--tavily.<字段>`）
+
+- `--tavily.topic <general|news|finance>` [单家/多渠道] 默认 `general`: 检索主题。
+- `--tavily.country <文本>` [单家/多渠道]: 国家/地区优先（如 `"united states"`、`china`）。
+- `--tavily.search_depth <basic|advanced>` [仅单家] 默认 `basic`: 检索深度（`advanced` 消耗双倍额度）。
+- `--tavily.days <正整数>` [仅单家]: 最近天数，**仅在 `--tavily.topic news` 时有效**，且不能与公共日期参数混用。
+- `--tavily.time_range <day|week|month|year|d|w|m|y>` [仅单家]: 相对时间范围，不能与公共日期参数混用。
+- `--tavily.include_raw_content <true|false>` [仅单家]: 是否返回原始网页内容。
+
+查看实时帮助：`node {skill_path}/scripts/platypus.js --provider tavily --help`。

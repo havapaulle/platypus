@@ -13,7 +13,7 @@ params 表示所选能力的专用参数. required=false 仍可能在 descriptio
 
 ## 响应
 
-成功响应的 code 为 0, data.results 为结果数组, metadata 包含返回数量和搜索耗时. title 可为空字符串; snippet 和 content 不可用时可以省略. `format=markdown` 改变 `data.results[].content`, 外层仍为 JSON. adapter 保留原始 JSON 文本, 不统一结果结构.
+成功响应的 code 为 0, data.results 为结果数组, metadata 包含返回数量和搜索耗时. title 可为空字符串; snippet 和 content 不可用时可以省略. `format=markdown` 改变 `data.results[].content`, 外层仍为 JSON. v2 统一入口会将 `data.results` 归一化为统一 JSON v2 结构（`results[]` 含 `url`/`title`/`snippet`/`published_at`），不再输出原始未归一化 JSON；`params` 任意动态 JSON 字段在 v2 CLI 中未开放.
 
 公开路径包括 `data.results[].title`, `data.results[].url`, 可选的 snippet/content, `data.metadata.total_results` 和 `data.metadata.search_time_ms`. request_id 用于请求追踪.
 

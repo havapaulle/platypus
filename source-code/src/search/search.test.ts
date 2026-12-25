@@ -1,1191 +1,2561 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { epochal } from '../providers/epochal.js';
-import { linkup } from '../providers/linkup.js';
-import { parallel } from '../providers/parallel.js';
-import { tinyfish } from '../providers/tinyfish.js';
-import { you } from '../providers/you.js';
-import { parseSearch } from './options.js';
-import { plan } from './plan.js';
-import { canonical, collect, counters, fuse } from './results.js';
-import { unified } from './run.js';
+import { decodeHTMLAttribute } from 'entities';
+import { marked } from 'marked';
+import {
+  extractLinks,
+  findNewlyAddedLink,
+  normalizeLinkTarget,
+  parseSrcsetUrls,
+} from '../ai/links.js';
+import type { GetConfig } from '../config.js';
+import {
+  ALL_PROVIDERS,
+  DEFAULT_RRF_COEFFICIENTS,
+  REGISTERED_PROVIDER_IDS,
+  SPECIAL_PROVIDER_IDS,
+  WEB_PROVIDER_IDS,
+  getSpecialProvider,
+  getWebProvider,
+} from '../providers/registry.js';
+import { prepareBatch } from './executor.js';
+import { canonicalUrl } from './filter.js';
+import { parseSearchRequest } from './options.js';
+import { searchService } from './run.js';
+import { formatProviderHelp, mergeProviderParams } from './schema.js';
+import { PreflightError, type UnifiedResponseDTO, type WebId } from './types.js';
 
-function search(args: string[], config: Record<string, string> = {}) {
-  return parseSearch(['--search', '123', ...args], (key) => config[key], '2026-01-01');
+function configFrom(values: Record<string, string | undefined>): GetConfig {
+  return (name) => values[name];
 }
 
-test('priority and fusion use the same eleven channels with default tiers and overrides', () => {
-  const settings = {
-    PLATYPUS_PRIORITY: '{"anysearch":20,"exa":10}',
-    PLATYPUS_RRF_COEFFICIENTS: '{"exa":2.0}',
-  };
-  const priority = search([], settings);
-  const all = search(['--provider', 'all'], settings);
-  assert.equal(priority.names[0], 'anysearch');
-  assert.equal(all.names.length, 11);
-  assert.deepEqual(new Set(priority.names), new Set(all.names));
-  assert.equal(plan('exa', priority).coefficient, 1);
-  assert.equal(plan('exa', all).coefficient, 2.0);
-  assert.equal(plan('epochal', all).coefficient, 1.5);
-  assert.equal(plan('parallel', all).coefficient, 1.5);
-  assert.equal(plan('you', all).coefficient, 0.8);
-  assert.equal(plan('anysearch', all).coefficient, 0.5);
-  assert.equal(plan('tinyfish', all).coefficient, 0.5);
-  assert.equal(plan('linkup', all).coefficient, 0.5);
-  assert.throws(() => search([], { PLATYPUS_PRIORITY: '{"jina":5}' }));
-  assert.throws(() => search(['--provider', 'all'], { PLATYPUS_RRF_COEFFICIENTS: '{"exa":0}' }));
-});
-
-test('blank PLATYPUS_RRF_COEFFICIENTS does not throw and uses defaults', () => {
-  for (const value of ['', '   ']) {
-    const all = search(['--provider', 'all'], { PLATYPUS_RRF_COEFFICIENTS: value });
-    assert.equal(plan('exa', all).coefficient, 1.5);
-    assert.equal(plan('brave', all).coefficient, 1.0);
-    assert.equal(plan('you', all).coefficient, 0.8);
-    assert.equal(plan('anysearch', all).coefficient, 0.5);
+function allKeysConfig(extra: Record<string, string | undefined> = {}): GetConfig {
+  const keys: Record<string, string | undefined> = {};
+  for (const id of WEB_PROVIDER_IDS) {
+    keys[`PLATYPUS_${id.toUpperCase()}_API_KEY`] = `test-key-${id}`;
   }
-});
-
-test('preflight rejects unsupported modes, incompatible filters, and ambiguous paths', () => {
-  for (const args of [
-    ['--provider', 'ollama'],
-    ['--provider', 'exa,exa'],
-    ['--provider', 'exa,tavily', '--topic', 'news'],
-    ['--topic', 'news'],
-    ['--max_per_host', '0'],
-    ['--limit', '51'],
-    ['--include_domains', '[""]'],
-    ['--include_domains', '["https://github.io"]'],
-    ['--include_domains', '["*.github.io"]'],
-    ['--include_domains', '["github.io:443"]'],
-    ['--include_domains', '["bad_host.io"]'],
-    ['--include_domains', '["docs.example.com"]', '--exclude_domains', '["example.com"]'],
-    ['--site_path', 'example.com/docs', '--include_domains', '["sub.example.com"]'],
-    ['--after', '2025-02-29'],
-    ['--before', '0001-01-01'],
-    ['--after', '9999-12-31'],
-    ['--after', '2026-03-01', '--before', '2026-03-02'],
-  ])
-    assert.throws(() => search(args), args.join(' '));
-  for (const path of [
-    'https://example.com/a',
-    '*.example.com/a',
-    'example.com:80/a',
-    'example.com/%2E./a',
-    'example.com/x?q',
-  ])
-    assert.throws(() => search(['--site_path', path]));
-});
-
-test('single-provider merge preserves nested native parameters, rejects generated keys', () => {
-  const exa = search(['--provider', 'exa', '--contents', '{"text":true}', '--custom', '[1,2]']);
-  assert.deepEqual(plan('exa', exa).params, {
-    type: 'auto',
-    query: '123',
-    numResults: 5,
-    contents: { text: true },
-    custom: [1, 2],
-  });
-  assert.throws(() => plan('exa', search(['--provider', 'exa', '--numResults', '2'])), /冲突/u);
-  assert.equal(
-    plan('tavily', search(['--provider', 'tavily', '--topic', 'news'])).params.topic,
-    'news',
-  );
-});
-
-test('one day across leap year, native boundaries and finite sentinels', () => {
-  const s = search(['--after', '2024-02-28', '--before', '2024-03-01']);
-  assert.deepEqual(plan('brave', s).time, { freshness: '2024-02-29to2024-02-29' });
-  assert.equal(plan('perplexity', s).params.search_before_date_filter, '03/01/2024');
-  assert.equal(plan('exa', s).params.endPublishedDate, '2024-02-29T23:59:59.999Z');
-  assert.equal(plan('keenable', s).params.published_after, '2024-02-29');
-  assert.equal(plan('tavily', s).params.start_date, '2024-02-28');
-  assert.equal(plan('brave', search(['--after', '2026-01-01'])).time, null);
-  assert.throws(() => plan('brave', search(['--provider', 'brave', '--before', '1970-01-01'])));
-  assert.equal(
-    collect(plan('exa', s), s, { results: [{ url: 'https://example.com' }] }, counters()).length,
-    1,
-  );
-});
-
-test('AnySearch requires a UTC-comparable day; rejects business errors', () => {
-  const s = search(['--after', '2024-02-28', '--before', '2024-03-01']);
-  const p = plan('anysearch', s);
-  const stats = counters();
-  const results = [
-    '2024-02-29',
-    'yesterday',
-    '2024-02-29T00:30:00+01:00',
-    '2024-03-01T00:30:00+01:00',
-  ].map((published_at) => ({ published_at, url: 'https://example.com' }));
-  const votes = collect(p, s, { code: 0, data: { results } }, stats);
-  assert.deepEqual(
-    votes.map((v) => v.source_rank),
-    [4],
-  );
-  assert.deepEqual(stats.dropped_by_reason, { unknown_date: 2, outside_dates: 1 });
-  assert.throws(() => collect(p, s, { code: 1, data: { results } }, counters()));
-});
-
-test('exact site path, URL case and Unicode text apply to the displayed source', () => {
-  const s = search([
-    '--site_path',
-    'BÜCHER.de./docs/',
-    '--url_contains',
-    '?q=X',
-    '--title_contains',
-    'Café & tea',
-    '--snippet_max_chars',
-    '2',
-  ]);
-  const results = [
-    'bücher.de/docs?q=X',
-    'bücher.de/docs/a?q=X',
-    'bücher.de/docs-old?q=X',
-    'bücher.de/docs%2Fa?q=X',
-    'bücher.de/docs?q=x',
-    'www.bücher.de/docs?q=X',
-  ].map((hostPath) => ({
-    url: `https://${hostPath}`,
-    title: '<b>CAFE\u0301  &amp; Tea</b>',
-    content: '🙂茶!',
-  }));
-  const votes = collect(plan('tavily', s), s, { results }, counters());
-  assert.deepEqual(
-    votes.map((v) => v.source_rank),
-    [1, 2],
-  );
-  assert.equal(votes[0]?.data.title, '<b>CAFÉ & Tea</b>');
-  assert.equal(votes[0]?.data.snippet, '🙂茶');
-  assert.equal(votes[0]?.data.truncated, true);
-});
-
-test('only the earliest eligible vote counts, then global host cap before limit', () => {
-  const s = search([
-    '--provider',
-    'exa,tavily',
-    '--limit',
-    '2',
-    '--max_per_host',
-    '1',
-    '--title_contains',
-    'match',
-    '--include_domains',
-    '["example.com"]',
-    '--exclude_domains',
-    '["ads.example.com"]',
-  ]);
-  const stats = { exa: counters(), tavily: counters() };
-  const row = (path: string) => ({ url: `https://${path}`, title: 'match' });
-  const exa = collect(
-    plan('exa', s),
-    s,
-    {
-      results: [
-        { ...row('example.com/a'), title: '' },
-        row('example.com/a?utm_source=x'),
-        row('example.com/a#note'),
-        row('ads.example.com'),
-      ],
-    },
-    stats.exa,
-  );
-  const tavily = collect(
-    plan('tavily', s),
-    s,
-    {
-      results: [
-        row('example.com/b'),
-        row('example.com/a'),
-        row('badexample.com'),
-        row('www.example.com'),
-      ],
-    },
-    stats.tavily,
-  );
-  const { results } = fuse(s, [...exa, ...tavily], stats);
-  assert.equal(results[0]?.score, 1.5 / 62 + 1.0 / 62);
-  assert.deepEqual(results[0]?.source_ranks, { exa: 2, tavily: 2 });
-  assert.equal(results[1]?.url, 'https://www.example.com/');
-  assert.equal(stats.exa.duplicates, 1);
-  assert.deepEqual(stats.exa.dropped_by_reason, { missing_title: 1, exclude_domains: 1 });
-  assert.deepEqual(stats.tavily.dropped_by_reason, { include_domains: 1, max_per_host: 1 });
-});
-
-test('canonical URLs retain signed queries and hash routes', () => {
-  const key = (path: string) => canonical(new URL(`https://EXAMPLE.COM:443/${path}`));
-  assert.equal(key('x?utm_source=1&z=a%20b#anchor'), key('x?z=a%20b'));
-  for (const path of ['x/', 'X', 'x#/a', 'x#!/a', 'x?sig=1&utm_source=1'])
-    assert.notEqual(key(path), key('x'));
-  assert.notEqual(key('x?sig=1&utm_source=1'), key('x?sig=1'));
-});
-
-test('no configured providers produces structured failure without sending requests', async () => {
-  const result = await unified(['--search', 'x', '--provider', 'all'], () => undefined, 1000);
-  const data = JSON.parse(result.rawResponse);
-  assert.equal(result.ok, false);
-  assert.equal(data.shortfall, 5);
-  assert.deepEqual(data.failures, []);
-  assert.equal(data.skipped.length, 11);
-  for (const item of data.skipped) {
-    assert.equal(item.reason, 'not_configured');
-  }
-  for (const p of Object.values<{ reason: string; requested: number }>(data.providers)) {
-    assert.equal(p.reason, 'not_configured');
-    assert.equal(p.requested, 0);
-  }
-});
-
-test('equal priority randomizes within each weight tier while keeping tier-1 before tier-2', (t) => {
-  const tier1 = new Set(['exa', 'keenable', 'perplexity', 'epochal', 'parallel']);
-  const tier2 = new Set(['brave', 'tavily', 'anysearch', 'you', 'tinyfish', 'linkup']);
-  let draw = 0;
-  const random = t.mock.method(Math, 'random', () => ++draw / 100);
-  const asc = search([]).names;
-  assert.deepEqual(new Set(asc.slice(0, 5)), tier1);
-  assert.deepEqual(new Set(asc.slice(5)), tier2);
-  random.mock.mockImplementation(() => --draw / 100);
-  const desc = search([]).names;
-  assert.deepEqual(desc.slice(0, 5), [...asc.slice(0, 5)].reverse());
-  assert.deepEqual(desc.slice(5), [...asc.slice(5)].reverse());
-});
-
-test('partial priority defaults to tier weight and blank priority uses defaults', () => {
-  for (const value of ['', '   ']) {
-    assert.equal(search([], { PLATYPUS_PRIORITY: value }).names.length, 11);
-  }
-  const { names } = search([], { PLATYPUS_PRIORITY: '{"tavily":5,"brave":0.5}' });
-  assert.equal(names[0], 'tavily');
-  assert.equal(names.at(-1), 'brave');
-});
-
-test('title_contains keeps literal angle brackets and rejects different type arguments', () => {
-  const results = ['List<T>', 'Vector<int>   API', 'vector<float> API', 'vector API'].map(
-    (title, i) => ({ title, url: `https://example.com/${i}` }),
-  );
-  for (const [term, title] of [
-    ['<T>', 'List<T>'],
-    ['vector<INT> api', 'Vector<int> API'],
-  ] as const) {
-    const s = search(['--title_contains', term]);
-    const votes = collect(plan('exa', s), s, { results }, counters());
-    assert.deepEqual(
-      votes.map((vote) => vote.data.title),
-      [title],
-    );
-  }
-});
-
-function configured(name: string) {
-  if (name === 'PLATYPUS_PRIORITY') return '{"exa":10,"anysearch":9,"keenable":8,"tavily":7}';
-  if (name.endsWith('_API_KEY')) return 'local-test';
+  return configFrom({ ...keys, ...extra });
 }
 
-const hit = { url: 'https://example.com/', title: 'Example' };
+function makeRequest(
+  args: string[],
+  config: GetConfig = allKeysConfig(),
+  extra?: {
+    today?: string;
+    aiEnabled?: boolean;
+    aiPrompt?: string;
+    aiTimeoutRaw?: string;
+    timeoutMs?: number;
+  },
+) {
+  return parseSearchRequest(args, config, {
+    providerTimeoutMs: extra?.timeoutMs ?? 5000,
+    ai: {
+      enabled: extra?.aiEnabled ?? false,
+      prompt: extra?.aiPrompt,
+      timeoutRaw: extra?.aiTimeoutRaw,
+    },
+    today: extra?.today ?? '2026-12-25',
+  });
+}
 
-test('priority retries HTTP 200 business errors and broken JSON until an adapter succeeds', async (t) => {
-  const responses = [
-    Response.json({ error: 'quota_exceeded', results: [] }),
-    Response.json({
-      code: 1,
-      request_id: 'req-as-1',
-      message: 'SECRET_ANYSEARCH_BODY_NEVER_EXPOSE',
-      data: { results: [] },
-    }),
-    new Response('{'),
-    Response.json({ results: [hit] }),
-  ];
-  t.mock.method(globalThis, 'fetch', async () => responses.shift());
-  const result = await unified(['--search', 'x'], configured, 1000);
-  const data = JSON.parse(result.rawResponse);
-  assert.equal(result.ok, true);
-  assert.equal(data.used_provider, 'tavily');
-  assert.equal(data.results.length, 1);
-  assert.equal(result.rawResponse.includes('SECRET_ANYSEARCH_BODY_NEVER_EXPOSE'), false);
-  assert.deepEqual(data.failures, [
-    {
-      provider: 'exa',
-      kind: 'upstream_error',
-      http_status: 200,
-      reason: 'upstream_error: quota_exceeded',
-    },
-    {
-      provider: 'anysearch',
-      kind: 'upstream_error',
-      http_status: 200,
-      reason: 'upstream_error (code=1); request_id=req-as-1',
-    },
-    {
-      provider: 'keenable',
-      kind: 'invalid_json',
-      http_status: 200,
-      reason: 'invalid_json',
-    },
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+test('registry exposes 11 web + 2 special providers, excludes ollama and jina', () => {
+  assert.deepEqual(WEB_PROVIDER_IDS, [
+    'exa',
+    'keenable',
+    'perplexity',
+    'epochal',
+    'parallel',
+    'brave',
+    'tavily',
+    'anysearch',
+    'you',
+    'tinyfish',
+    'linkup',
   ]);
-  assert.equal(data.providers.exa.status, 'failed');
-  assert.equal(data.providers.exa.http_status, 200);
-  assert.equal(data.providers.exa.reason, 'upstream_error: quota_exceeded');
-  assert.equal(data.providers.anysearch.reason, 'upstream_error (code=1); request_id=req-as-1');
-  assert.equal(data.providers.keenable.reason, 'invalid_json');
-  assert.equal(data.providers.brave.requested, 0);
-  assert.deepEqual(
-    data.skipped.map((item: { provider: string; reason: string }) => item.reason),
-    Array(7).fill('not_needed'),
-  );
+  assert.deepEqual(SPECIAL_PROVIDER_IDS, ['doubao', 'zhihu']);
+  assert.equal(ALL_PROVIDERS.length, 13);
+  assert.equal(REGISTERED_PROVIDER_IDS.includes('ollama' as never), false);
+  assert.equal(REGISTERED_PROVIDER_IDS.includes('jina' as never), false);
+  assert.equal(DEFAULT_RRF_COEFFICIENTS.exa, 1.5);
+  assert.equal(DEFAULT_RRF_COEFFICIENTS.you, 0.8);
+  assert.equal(DEFAULT_RRF_COEFFICIENTS.linkup, 0.5);
+
+  const exaHelp = formatProviderHelp(getWebProvider('exa'));
+  assert.match(exaHelp, /--exa\.contents\.text/u);
+  assert.match(exaHelp, /PLATYPUS_EXA_API_KEY/u);
 });
 
-test('valid empty and filtered lists succeed without fallback', async (t) => {
-  const responses = [[], [hit]];
-  const request = t.mock.method(globalThis, 'fetch', async () =>
-    Response.json({ results: responses.shift() }),
+test('D1: --provider is mandatory; PLATYPUS_PRIORITY is ignored; RRF coefficients validated only in fusion', () => {
+  assert.throws(() => makeRequest(['--search', 'node']), PreflightError);
+  assert.throws(() => makeRequest(['--provider', '', '--search', 'node']), PreflightError);
+  assert.throws(() => makeRequest(['--provider', 'exa,exa', '--search', 'node']), PreflightError);
+  assert.throws(() => makeRequest(['--provider', 'all,exa', '--search', 'node']), PreflightError);
+  assert.throws(() => makeRequest(['--provider', 'ollama', '--search', 'node']), PreflightError);
+  assert.throws(() => makeRequest(['--provider', 'jina', '--search', 'node']), PreflightError);
+  assert.throws(() => makeRequest(['--provider', 'zhihu', '--search', 'node']), PreflightError);
+  assert.throws(() => makeRequest(['--provider', 'doubao', '--search', 'node']), PreflightError);
+
+  // Malformed PLATYPUS_PRIORITY must be completely ignored
+  const badPriorityCfg = allKeysConfig({ PLATYPUS_PRIORITY: 'not-valid-json{{{' });
+  const singleReq = makeRequest(['--provider', 'exa', '--search', 'node'], badPriorityCfg);
+  assert.equal(singleReq.selection.mode, 'single');
+  assert.deepEqual(singleReq.selection.names, ['exa']);
+
+  // Blank RRF coefficients use defaults
+  const blankRrf = makeRequest(
+    ['--provider', 'all', '--search', 'node'],
+    allKeysConfig({ PLATYPUS_RRF_COEFFICIENTS: '   ' }),
   );
-  for (const received of [0, 1]) {
-    const result = await unified(['--search', 'x', '--title_contains', 'absent'], configured, 1000);
-    const data = JSON.parse(result.rawResponse);
-    assert.equal(result.ok, true);
-    assert.equal(data.used_provider, 'exa');
-    assert.equal(data.providers.exa.received, received);
-    assert.equal(data.results.length, 0);
-  }
-  assert.equal(request.mock.callCount(), 2);
-});
-
-test('fusion uses adapter success for partial and total HTTP 200 failures', async (t) => {
-  const request = t.mock.method(globalThis, 'fetch', async (url: string) =>
-    Response.json(url.includes('exa.ai') ? { error: true } : { results: [] }),
-  );
-  const args = ['--search', 'x', '--provider', 'exa,tavily'];
-  const result = await unified(args, configured, 1000);
-  const { providers } = JSON.parse(result.rawResponse);
-  assert.equal(result.ok, true);
-  assert.equal(providers.exa.status, 'failed');
-  assert.equal(providers.tavily.status, 'ok');
-  request.mock.mockImplementation(async () => new Response('{'));
-  assert.equal((await unified(args, configured, 1000)).ok, false);
-});
-
-test('all skips only Brave outside its date range and isolates missing configuration', async (t) => {
-  const request = t.mock.method(globalThis, 'fetch', async (url: string) => {
-    const results = [{ ...hit, published_at: '9999-01-01T00:00:00Z' }];
-    if (url.includes('anysearch.com')) return Response.json({ code: 0, data: { results } });
-    if (url.includes('ydc-index.io')) {
-      return Response.json({
-        results: { web: [{ ...hit, page_age: '9999-01-01T00:00:00' }] },
-      });
-    }
-    if (url.includes('linkup.so')) {
-      return Response.json({
-        results: [{ name: 'Example', url: hit.url, content: 'text', publishedAt: '9999-01-01' }],
-      });
-    }
-    return Response.json({ results });
-  });
-  const today = new Date().toISOString().slice(0, 10);
-  const args = ['--search', 'x', '--provider', 'all', '--after', today];
-  const result = await unified(args, configured, 1000);
-  const { providers, results } = JSON.parse(result.rawResponse);
-  assert.equal(result.ok, true);
-  assert.equal(request.mock.callCount(), 10);
-  assert.equal(providers.brave.reason, 'brave_date_range');
-  assert.equal(providers.brave.requested, 0);
-  assert.equal(results[0].providers.length, 10);
-  const missing = await unified(
-    args,
-    (name) => (name.includes('BRAVE') ? undefined : configured(name)),
-    1000,
-  );
-  assert.equal(missing.ok, true);
-  assert.equal(JSON.parse(missing.rawResponse).providers.brave.reason, 'not_configured');
-  assert.equal(request.mock.callCount(), 20);
-});
-
-test('shared hosting and public-suffix domains work in include_domains, exclude_domains, and site_path', () => {
-  const included = search([
-    '--include_domains',
-    '["github.io","readthedocs.io"]',
-    '--exclude_domains',
-    '["spam.github.io"]',
-  ]);
-  assert.deepEqual(included.include, ['github.io', 'readthedocs.io']);
-  assert.deepEqual(included.exclude, ['spam.github.io']);
-  assert.deepEqual(plan('tavily', included).params.include_domains, [
-    'github.io',
-    'readthedocs.io',
-  ]);
-  const includeStats = counters();
-  const includeVotes = collect(
-    plan('tavily', included),
-    included,
-    {
-      results: [
-        { url: 'https://foo.github.io/guide', title: 'Foo' },
-        { url: 'https://github.io/', title: 'GitHub Pages' },
-        { url: 'https://requests.readthedocs.io/en/latest/', title: 'Requests' },
-        { url: 'https://spam.github.io/ad', title: 'Spam' },
-        { url: 'https://example.com/', title: 'Other' },
-      ],
-    },
-    includeStats,
-  );
-  assert.deepEqual(
-    includeVotes.map((v) => v.source_rank),
-    [1, 2, 3],
-  );
-  assert.deepEqual(includeStats.dropped_by_reason, {
-    exclude_domains: 1,
-    include_domains: 1,
-  });
-
-  const site = search(['--site_path', 'github.io/docs/']);
-  assert.deepEqual(site.site, { host: 'github.io', path: '/docs' });
-  assert.deepEqual(plan('exa', site).params.includeDomains, ['github.io']);
-  const siteStats = counters();
-  const siteVotes = collect(
-    plan('exa', site),
-    site,
-    {
-      results: [
-        { url: 'https://github.io/docs/start', title: 'Start' },
-        { url: 'https://foo.github.io/docs/start', title: 'Subdomain' },
-        { url: 'https://github.io/other', title: 'Other Path' },
-      ],
-    },
-    siteStats,
-  );
-  assert.deepEqual(
-    siteVotes.map((v) => v.source_rank),
-    [1],
-  );
-  assert.deepEqual(siteStats.dropped_by_reason, { site_path: 2 });
-
-  const excluded = search(['--exclude_domains', '["github.io","readthedocs.io"]']);
-  assert.deepEqual(excluded.exclude, ['github.io', 'readthedocs.io']);
-  const excludeStats = counters();
-  const excludeVotes = collect(
-    plan('keenable', excluded),
-    excluded,
-    {
-      results: [
-        { url: 'https://foo.github.io/blog', title: 'Pages' },
-        { url: 'https://requests.readthedocs.io/en/latest/', title: 'RTD' },
-        { url: 'https://example.com/', title: 'Keep' },
-      ],
-    },
-    excludeStats,
-  );
-  assert.deepEqual(
-    excludeVotes.map((v) => v.source_rank),
-    [3],
-  );
-  assert.deepEqual(excludeStats.dropped_by_reason, { exclude_domains: 2 });
-});
-
-test('fusion surfaces partial and total failures with provider and safe reason', async (t) => {
-  const request = t.mock.method(globalThis, 'fetch', async (url: string) => {
-    if (url.includes('exa.ai')) {
-      return Response.json({ error: { message: 'rate limit exceeded' } }, { status: 429 });
-    }
-    if (url.includes('tavily.com')) {
-      return Response.json({ results: [hit] });
-    }
-    return Response.json({ results: [] });
-  });
-  const partial = await unified(['--search', 'x', '--provider', 'exa,tavily'], configured, 1000);
-  const partialData = JSON.parse(partial.rawResponse);
-  assert.equal(partial.ok, true);
-  assert.equal(partialData.results.length, 1);
-  assert.deepEqual(partialData.failures, [
-    {
-      provider: 'exa',
-      kind: 'http_error',
-      http_status: 429,
-      reason: 'HTTP 429: rate limit exceeded',
-    },
-  ]);
-  assert.deepEqual(partialData.skipped, []);
-
-  request.mock.mockImplementation(async (url: string) => {
-    if (url.includes('exa.ai')) {
-      return Response.json({ error: 'service unavailable' }, { status: 503 });
-    }
-    const err = new TypeError('fetch failed') as TypeError & { cause?: { code: string } };
-    err.cause = { code: 'ECONNREFUSED' };
-    throw err;
-  });
-  const allFailed = await unified(['--search', 'x', '--provider', 'exa,tavily'], configured, 1000);
-  const allFailedData = JSON.parse(allFailed.rawResponse);
-  assert.equal(allFailed.ok, false);
-  assert.equal(allFailedData.results.length, 0);
-  assert.deepEqual(allFailedData.failures, [
-    {
-      provider: 'exa',
-      kind: 'http_error',
-      http_status: 503,
-      reason: 'HTTP 503: service unavailable',
-    },
-    {
-      provider: 'tavily',
-      kind: 'network_error',
-      http_status: null,
-      reason: 'network_error: ECONNREFUSED',
-    },
-  ]);
-  assert.deepEqual(allFailedData.skipped, []);
-});
-
-test('single mode distinguishes failed from skipped and propagates exact failure reason', async (t) => {
-  t.mock.method(globalThis, 'fetch', async () =>
-    Response.json({ detail: { error: 'invalid api key' } }, { status: 401 }),
-  );
-  const failed = await unified(['--search', 'x', '--provider', 'tavily'], configured, 1000);
-  const failedData = JSON.parse(failed.rawResponse);
-  assert.equal(failed.ok, false);
-  assert.deepEqual(failedData.failures, [
-    {
-      provider: 'tavily',
-      kind: 'http_error',
-      http_status: 401,
-      reason: 'HTTP 401: invalid api key',
-    },
-  ]);
-  assert.deepEqual(failedData.skipped, []);
-
-  const unconfigured = await unified(
-    ['--search', 'x', '--provider', 'tavily'],
-    () => undefined,
-    1000,
-  );
-  const unconfiguredData = JSON.parse(unconfigured.rawResponse);
-  assert.equal(unconfigured.ok, false);
-  assert.deepEqual(unconfiguredData.failures, []);
-  assert.deepEqual(unconfiguredData.skipped, [{ provider: 'tavily', reason: 'not_configured' }]);
-});
-
-test('failure reasons redact secrets and never read AnySearch or Keenable error bodies', async (t) => {
-  const secretKey = 'super-secret-test-key-98765';
-  const withSecret = (name: string) => (name.endsWith('_API_KEY') ? secretKey : configured(name));
-
-  let anysearchBodyRead = false;
-  let keenableBodyRead = false;
-  let anysearchBodyCancelled = false;
-  let keenableBodyCancelled = false;
-  t.mock.method(globalThis, 'fetch', async (url: string) => {
-    if (url.includes('anysearch.com')) {
-      const stream = new ReadableStream(
-        {
-          pull(controller) {
-            anysearchBodyRead = true;
-            controller.enqueue(new TextEncoder().encode('{"error":"SECRET_ANYSEARCH_402"}'));
-            controller.close();
-          },
-          cancel() {
-            anysearchBodyCancelled = true;
-          },
-        },
-        { highWaterMark: 0 },
-      );
-      return new Response(stream, {
-        status: 402,
-        headers: { 'X-Request-ID': 'as-req-402' },
-      });
-    }
-    if (url.includes('keenable.ai')) {
-      const stream = new ReadableStream(
-        {
-          pull(controller) {
-            keenableBodyRead = true;
-            controller.enqueue(new TextEncoder().encode('{"error":"SECRET_KEENABLE_402"}'));
-            controller.close();
-          },
-          cancel() {
-            keenableBodyCancelled = true;
-          },
-        },
-        { highWaterMark: 0 },
-      );
-      return new Response(stream, {
-        status: 402,
-        headers: { 'X-Request-Id': 'kn-req-402' },
-      });
-    }
-    if (url.includes('exa.ai')) {
-      return Response.json(
-        { error: `Invalid key ${secretKey} with Bearer tok_abc12345` },
-        { status: 401 },
-      );
-    }
-    if (url.includes('tavily.com')) {
-      return new Response(null, { status: 302, headers: { Location: 'https://evil.example/x' } });
-    }
-    return Response.json({ results: [hit] });
-  });
-
-  const result = await unified(
-    ['--search', 'x', '--provider', 'anysearch,keenable,exa,tavily,perplexity'],
-    withSecret,
-    1000,
-  );
-  const data = JSON.parse(result.rawResponse);
-  assert.equal(result.ok, true);
-  assert.equal(anysearchBodyRead, false);
-  assert.equal(keenableBodyRead, false);
-  assert.equal(anysearchBodyCancelled, true);
-  assert.equal(keenableBodyCancelled, true);
-  assert.equal(result.rawResponse.includes('SECRET_ANYSEARCH_402'), false);
-  assert.equal(result.rawResponse.includes('SECRET_KEENABLE_402'), false);
-  assert.equal(result.rawResponse.includes(secretKey), false);
-  assert.equal(result.rawResponse.includes('tok_abc12345'), false);
-  assert.equal(result.rawResponse.includes('evil.example'), false);
-  assert.deepEqual(data.failures, [
-    {
-      provider: 'anysearch',
-      kind: 'http_error',
-      http_status: 402,
-      reason: 'HTTP 402; request_id=as-req-402',
-    },
-    {
-      provider: 'keenable',
-      kind: 'http_error',
-      http_status: 402,
-      reason: 'HTTP 402; request_id=kn-req-402',
-    },
-    {
-      provider: 'exa',
-      kind: 'http_error',
-      http_status: 401,
-      reason: 'HTTP 401: Invalid key [REDACTED] with Bearer [REDACTED]',
-    },
-    {
-      provider: 'tavily',
-      kind: 'http_error',
-      http_status: 302,
-      reason: 'HTTP 302 (redirect not followed)',
-    },
-  ]);
-});
-
-test('timeout and skipped date-range are separated cleanly in failures and skipped', async (t) => {
-  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
-    if (url.includes('exa.ai')) {
-      await new Promise((_, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
-      });
-    }
-    return Response.json({ results: [hit] });
-  });
-  const today = new Date().toISOString().slice(0, 10);
-  const result = await unified(
-    ['--search', 'x', '--provider', 'exa,tavily,brave', '--after', today],
-    configured,
-    50,
-  );
-  const data = JSON.parse(result.rawResponse);
-  assert.equal(result.ok, true);
-  assert.deepEqual(data.failures, [
-    {
-      provider: 'exa',
-      kind: 'timeout',
-      http_status: null,
-      reason: 'timeout (50ms)',
-    },
-  ]);
-  assert.deepEqual(data.skipped, [{ provider: 'brave', reason: 'brave_date_range' }]);
-});
-
-test('brave pushes include_domains and site_path into q via site: syntax', () => {
-  const single = search(['--include_domains', '["docs.python.org"]']);
-  assert.equal(plan('brave', single).params.q, '123 site:docs.python.org');
-  const multi = search(['--include_domains', '["nodejs.org","python.org"]']);
-  assert.equal(plan('brave', multi).params.q, '123 (site:nodejs.org OR site:python.org)');
-  const site = search(['--site_path', 'docs.python.org/3']);
-  assert.equal(plan('brave', site).params.q, '123 site:docs.python.org');
-});
-
-test('new providers plan defaults, domain/date mappings, and Chinese You.com language', () => {
-  const zh = parseSearch(
-    [
-      '--search',
-      '个人养老金政策',
-      '--include_domains',
-      '["gov.cn"]',
-      '--exclude_domains',
-      '["spam.com"]',
-      '--after',
-      '2025-12-31',
-      '--before',
-      '2026-01-02',
-    ],
-    () => undefined,
-    '2026-01-10',
-  );
-
-  const ep = plan('epochal', zh);
-  assert.equal(ep.params.num_results, 10);
-  assert.equal(ep.params.include_text, false);
-  assert.equal(ep.params.max_snippet_characters, 1000);
-  assert.deepEqual(ep.params.domains, ['gov.cn']);
-  assert.deepEqual(ep.params.exclude_domains, ['spam.com']);
-  assert.equal(ep.params.published_after, '2026-01-01T00:00:00Z');
-  assert.equal(ep.params.published_before, '2026-01-01T23:59:59Z');
-
-  const par = plan('parallel', zh);
-  assert.equal(par.params.mode, 'fast');
-  assert.deepEqual(par.params.search_queries, ['个人养老金政策']);
-  assert.deepEqual(par.params.advanced_settings, {
-    max_results: 10,
-    source_policy: {
-      include_domains: ['gov.cn'],
-      exclude_domains: ['spam.com'],
-      after_date: '2026-01-01',
-    },
-  });
-
-  const youPlan = plan('you', zh);
-  assert.equal(youPlan.params.language, 'ZH-HANS');
-  assert.deepEqual(youPlan.params.extraction, { extraction_mode: 'highlights' });
-  assert.equal(youPlan.params.freshness, '2026-01-01to2026-01-01');
-  assert.deepEqual(youPlan.params.include_domains, ['gov.cn']);
-  assert.equal(youPlan.params.exclude_domains, undefined);
-
-  const tf = plan('tinyfish', zh);
-  assert.equal(tf.params.include_domains, 'gov.cn');
-  assert.equal(tf.params.exclude_domains, 'spam.com');
-  assert.equal(tf.params.after_date, '2026-01-01');
-  assert.equal(tf.params.before_date, '2026-01-01');
-
-  const lk = plan('linkup', zh);
-  assert.equal(lk.params.depth, 'standard');
-  assert.equal(lk.params.outputType, 'searchResults');
-  assert.equal(lk.params.fromDate, undefined);
-  assert.equal(lk.params.toDate, '2026-01-01');
-});
-
-test('new providers extract fields and enforce local date boundaries', () => {
-  const s = search(['--after', '2025-12-31', '--before', '2026-01-02']);
-
-  // Parallel local upper-bound check
-  const parStats = counters();
-  const parVotes = collect(
-    plan('parallel', s),
-    s,
-    {
-      results: [
-        {
-          url: 'https://a.example/',
-          title: 'A',
-          publish_date: '2026-01-01',
-          excerpts: ['p1', 'p2'],
-        },
-        { url: 'https://b.example/', title: 'B', publish_date: '2026-01-02', excerpts: ['late'] },
-        { url: 'https://c.example/', title: 'C', publish_date: null, excerpts: ['nodate'] },
-      ],
-    },
-    parStats,
-  );
-  assert.equal(parVotes.length, 1);
-  assert.equal(parVotes[0]?.data.snippet, 'p1\n\np2');
-  assert.deepEqual(parStats.dropped_by_reason, { outside_dates: 1, unknown_date: 1 });
-
-  // You.com single-sided date local filter + highlights extraction
-  const youAfter = search(['--after', '2026-01-01']);
-  const youStats = counters();
-  const youVotes = collect(
-    plan('you', youAfter),
-    youAfter,
-    {
-      results: {
-        web: [
-          {
-            url: 'https://a.example/',
-            title: 'A',
-            page_age: '2026-01-02T09:00:00',
-            contents: { highlights: ['H1', 'H2'] },
-          },
-          {
-            url: 'https://b.example/',
-            title: 'B',
-            page_age: '2026-01-01T23:59:59',
-            description: 'old',
-          },
-        ],
-      },
-    },
-    youStats,
-  );
-  assert.equal(youVotes.length, 1);
-  assert.equal(youVotes[0]?.data.snippet, 'H1\n\nH2');
-  assert.deepEqual(youStats.dropped_by_reason, { outside_dates: 1 });
-
-  // Linkup single-day local filter + name/content extraction
-  const lkStats = counters();
-  const lkVotes = collect(
-    plan('linkup', s),
-    s,
-    {
-      results: [
-        { name: 'Match', url: 'https://a.example/', content: 'body', publishedAt: '2026-01-01' },
-        { name: 'Earlier', url: 'https://b.example/', content: 'body', publishedAt: '2025-12-31' },
-      ],
-    },
-    lkStats,
-  );
-  assert.equal(lkVotes.length, 1);
-  assert.equal(lkVotes[0]?.data.title, 'Match');
-  assert.equal(lkVotes[0]?.data.snippet, 'body');
-  assert.deepEqual(lkStats.dropped_by_reason, { outside_dates: 1 });
-});
-
-test('new providers cancel non-200 error bodies without leaking upstream body', async (t) => {
-  let leaked = false;
-  t.mock.method(globalThis, 'fetch', async () => {
-    const stream = new ReadableStream(
-      {
-        pull(controller) {
-          leaked = true;
-          controller.enqueue(new TextEncoder().encode('{"error":"SECRET_NEW_PROVIDER_ERR"}'));
-          controller.close();
-        },
-      },
-      { highWaterMark: 0 },
-    );
-    return new Response(stream, { status: 403, headers: { 'X-Request-Id': 'req-new-403' } });
-  });
-  const result = await unified(
-    ['--search', 'x', '--provider', 'epochal,parallel,you,tinyfish,linkup'],
-    configured,
-    1000,
-  );
-  const data = JSON.parse(result.rawResponse);
-  assert.equal(result.ok, false);
-  assert.equal(leaked, false);
-  assert.equal(result.rawResponse.includes('SECRET_NEW_PROVIDER_ERR'), false);
-  assert.equal(data.failures.length, 5);
-  for (const item of data.failures) {
-    assert.equal(item.kind, 'http_error');
-    assert.equal(item.http_status, 403);
-    assert.equal(item.reason, 'HTTP 403; request_id=req-new-403');
-  }
-});
-
-test('new providers drop HTTP 200 business error bodies across single, partial fusion, and fallback', async (t) => {
-  const marker = 'UPSTREAM_SENSITIVE_MARKER_200';
-  const badHeaderId = 'invalid id with spaces';
-
-  // 1. All 5 new providers return HTTP 200 business error (without type) + invalid header request ID
-  t.mock.method(globalThis, 'fetch', async (url: string) => {
-    if (url.includes('exa.ai')) {
-      return Response.json({ results: [hit] });
-    }
-    if (url.includes('parallel.ai')) {
-      return Response.json(
-        { error: { message: `${marker}-parallel-generic` }, request_id: 'par-req-200' },
-        { status: 200, headers: { 'X-Request-Id': badHeaderId } },
-      );
-    }
-    return Response.json(
-      { error: { message: `${marker}-generic` } },
-      { status: 200, headers: { 'X-Request-ID': 'valid-req-200' } },
-    );
-  });
-
-  // Fusion partial success (5 new providers fail with 200 business error, Exa succeeds)
-  const partial = await unified(
-    ['--search', 'x', '--provider', 'epochal,parallel,you,tinyfish,linkup,exa'],
-    configured,
-    1000,
-  );
-  const partialData = JSON.parse(partial.rawResponse);
-  assert.equal(partial.ok, true);
-  assert.equal(partialData.results.length, 1);
-  assert.equal(partial.rawResponse.includes(marker), false);
-  assert.equal(partial.rawResponse.includes(badHeaderId), false);
-  assert.equal(partialData.failures.length, 5);
-  for (const item of partialData.failures) {
-    assert.equal(item.kind, 'upstream_error');
-    assert.equal(item.http_status, 200);
-    if (item.provider === 'parallel') {
-      assert.equal(item.reason, 'upstream_error (HTTP 200); request_id=par-req-200');
-    } else {
-      assert.equal(item.reason, 'upstream_error (HTTP 200); request_id=valid-req-200');
-    }
-    assert.equal(partialData.providers[item.provider].reason, item.reason);
+  assert.equal(blankRrf.selection.mode, 'fusion');
+  if (blankRrf.selection.mode === 'fusion') {
+    assert.equal(blankRrf.selection.coefficients.get('exa'), 1.5);
   }
 
-  // Priority fallback success (5 new providers prioritized above Exa, all fail with 200 business error)
-  const fallbackConfig = (key: string) => {
-    if (key === 'PLATYPUS_PRIORITY') {
-      return JSON.stringify({
-        epochal: 100,
-        parallel: 90,
-        you: 80,
-        tinyfish: 70,
-        linkup: 60,
-        exa: 50,
-      });
-    }
-    return configured(key);
-  };
-  const fallback = await unified(['--search', 'x'], fallbackConfig, 1000);
-  const fallbackData = JSON.parse(fallback.rawResponse);
-  assert.equal(fallback.ok, true);
-  assert.equal(fallbackData.results.length, 1);
-  assert.equal(fallback.rawResponse.includes(marker), false);
-  assert.equal(fallback.rawResponse.includes(badHeaderId), false);
-  assert.equal(fallbackData.failures.length, 5);
-  for (const item of fallbackData.failures) {
-    assert.equal(item.kind, 'upstream_error');
-    assert.equal(item.http_status, 200);
+  // Partial override works
+  const overrideRrf = makeRequest(
+    ['--provider', 'exa,tavily', '--search', 'node'],
+    allKeysConfig({ PLATYPUS_RRF_COEFFICIENTS: '{"exa":2.5}' }),
+  );
+  if (overrideRrf.selection.mode === 'fusion') {
+    assert.equal(overrideRrf.selection.coefficients.get('exa'), 2.5);
+    assert.equal(overrideRrf.selection.coefficients.get('tavily'), 1.0);
   }
 
-  // 2. Parallel with type="error" and structural invalid_response keep fixed diagnostics without leaking body
-  t.mock.method(globalThis, 'fetch', async (url: string) => {
-    if (url.includes('parallel.ai')) {
-      return Response.json(
-        { type: 'error', error: { message: `${marker}-parallel-typed` } },
-        { status: 200, headers: { 'X-Request-Id': badHeaderId } },
-      );
-    }
-    return Response.json(
-      { message: `${marker}-struct`, results: 'not-an-array' },
-      { status: 200, headers: { 'X-Request-Id': 'req-struct-1' } },
-    );
-  });
-  const typedAndStruct = await unified(
-    ['--search', 'x', '--provider', 'parallel,epochal'],
-    configured,
-    1000,
-  );
-  const typedData = JSON.parse(typedAndStruct.rawResponse);
-  assert.equal(typedAndStruct.ok, false);
-  assert.equal(typedAndStruct.rawResponse.includes(marker), false);
-  assert.equal(typedAndStruct.rawResponse.includes(badHeaderId), false);
-  assert.deepEqual(typedData.failures, [
-    {
-      provider: 'parallel',
-      kind: 'upstream_error',
-      http_status: 200,
-      reason: 'upstream_error (HTTP 200)',
-    },
-    {
-      provider: 'epochal',
-      kind: 'invalid_response',
-      http_status: 200,
-      reason: 'invalid_response: missing results array; request_id=req-struct-1',
-    },
-  ]);
-});
-
-test('epochal domain planning handles mutually exclusive, partial overlap, and parent-child domains', () => {
-  // 1. Completely mutually exclusive -> rejected at parseSearch, and direct plan() refuses empty whitelist
+  // Invalid RRF coefficients rejected in fusion, ignored in single
+  const badRrfCfg = allKeysConfig({ PLATYPUS_RRF_COEFFICIENTS: '{"exa":-1}' });
   assert.throws(
-    () => search(['--include_domains', '["github.com"]', '--exclude_domains', '["github.com"]']),
-    /互斥/u,
+    () => makeRequest(['--provider', 'all', '--search', 'node'], badRrfCfg),
+    PreflightError,
+  );
+  assert.doesNotThrow(() => makeRequest(['--provider', 'exa', '--search', 'node'], badRrfCfg));
+});
+
+test('D2: closed intervals for --after, --before, and --between across all 11 providers', () => {
+  // Mixing --between with --after/--before is rejected
+  assert.throws(
+    () =>
+      makeRequest([
+        '--provider',
+        'exa',
+        '--search',
+        'test',
+        '--between',
+        '2024-02-29,2024-02-29',
+        '--after',
+        '2024-02-29',
+      ]),
+    PreflightError,
+  );
+  // Inverted range rejected
+  assert.throws(
+    () =>
+      makeRequest(['--provider', 'exa', '--search', 'test', '--between', '2024-03-02,2024-03-01']),
+    PreflightError,
   );
   assert.throws(
     () =>
-      search(['--include_domains', '["sub.github.com"]', '--exclude_domains', '["github.com"]']),
-    /互斥/u,
+      makeRequest([
+        '--provider',
+        'exa',
+        '--search',
+        'test',
+        '--after',
+        '2024-03-02',
+        '--before',
+        '2024-03-01',
+      ]),
+    PreflightError,
   );
-  const manualExclusive = {
-    ...search(['--include_domains', '["github.com"]']),
-    exclude: ['github.com'],
+
+  // Same-day leap year closed interval: --after 2024-02-29 --before 2024-02-29 === --between 2024-02-29,2024-02-29
+  const reqBetween = makeRequest([
+    '--provider',
+    'all',
+    '--search',
+    'leap',
+    '--between',
+    '2024-02-29,2024-02-29',
+  ]);
+  const reqBounds = makeRequest([
+    '--provider',
+    'all',
+    '--search',
+    'leap',
+    '--after',
+    '2024-02-29',
+    '--before',
+    '2024-02-29',
+  ]);
+  assert.equal(reqBetween.common.dates.lower, '2024-02-29');
+  assert.equal(reqBetween.common.dates.upper, '2024-02-29');
+  assert.equal(reqBounds.common.dates.lower, '2024-02-29');
+  assert.equal(reqBounds.common.dates.upper, '2024-02-29');
+
+  const planFor = <K extends WebId>(id: K, req = reqBetween) => {
+    const desc = getWebProvider(id);
+    const extra = desc.web.decode([], 'single');
+    const res = desc.web.plan(req.common, extra as never, 1);
+    assert.equal(res.ready, true);
+    return res.plan;
   };
-  assert.throws(() => plan('epochal', manualExclusive), /互斥/u);
 
-  // 2. Partial overlap (exact duplicate & excluded parent covering included subdomain)
-  const partialExact = search([
-    '--include_domains',
-    '["nodejs.org","github.com"]',
-    '--exclude_domains',
-    '["github.com"]',
-  ]);
-  const partialExactPlan = plan('epochal', partialExact);
-  assert.deepEqual(partialExactPlan.params.domains, ['nodejs.org']);
-  assert.deepEqual(partialExactPlan.params.exclude_domains, ['github.com']);
-
-  const partialSub = search([
-    '--include_domains',
-    '["nodejs.org","docs.github.com"]',
-    '--exclude_domains',
-    '["github.com"]',
-  ]);
-  const partialSubPlan = plan('epochal', partialSub);
-  assert.deepEqual(partialSubPlan.params.domains, ['nodejs.org']);
-  assert.deepEqual(partialSubPlan.params.exclude_domains, ['github.com']);
-
-  // 3. Parent-child domain (included parent, excluded subdomain) preserved and locally verified
-  const parentChild = search([
-    '--include_domains',
-    '["gov.cn"]',
-    '--exclude_domains',
-    '["sz.gov.cn"]',
-  ]);
-  const parentChildPlan = plan('epochal', parentChild);
-  assert.deepEqual(parentChildPlan.params.domains, ['gov.cn']);
-  assert.deepEqual(parentChildPlan.params.exclude_domains, ['sz.gov.cn']);
-
-  const stats = counters();
-  const votes = collect(
-    parentChildPlan,
-    parentChild,
-    {
-      results: [
-        { url: 'https://www.gov.cn/a', title: 'Gov', snippet: 'ok' },
-        { url: 'https://sz.gov.cn/b', title: 'SZ', snippet: 'excluded' },
-      ],
-    },
-    stats,
+  assert.equal(planFor('exa').params.startPublishedDate, '2024-02-29T00:00:00.000Z');
+  assert.equal(planFor('exa').params.endPublishedDate, '2024-02-29T23:59:59.999Z');
+  assert.equal(planFor('keenable').params.published_after, '2024-02-29');
+  assert.equal(planFor('keenable').params.published_before, '2024-02-29');
+  assert.equal(planFor('perplexity').params.search_after_date_filter, '02/29/2024');
+  assert.equal(planFor('perplexity').params.search_before_date_filter, '03/01/2024');
+  assert.equal(planFor('epochal').params.published_after, '2024-02-29T00:00:00Z');
+  assert.equal(planFor('epochal').params.published_before, '2024-02-29T23:59:59Z');
+  assert.equal(planFor('brave').params.freshness, '2024-02-29to2024-02-29');
+  assert.equal(planFor('tavily').params.start_date, '2024-02-28');
+  assert.equal(planFor('tavily').params.end_date, '2024-03-01');
+  assert.equal(planFor('tavily').params.filter_by_published_date, true);
+  assert.equal(planFor('tinyfish').params.after_date, '2024-02-29');
+  assert.equal(planFor('tinyfish').params.before_date, '2024-02-29');
+  assert.equal(planFor('you').params.freshness, '2024-02-29to2024-02-29');
+  assert.equal(planFor('you').dateCheck, 'none');
+  assert.equal(planFor('anysearch').dateCheck, 'utcDay');
+  assert.equal(planFor('parallel').dateCheck, 'calendarDay');
+  assert.deepEqual(
+    (planFor('parallel').params.advanced_settings as Record<string, unknown>).source_policy,
+    { after_date: '2024-02-29' },
   );
-  assert.equal(votes.length, 1);
-  assert.equal(votes[0]?.data.url, 'https://www.gov.cn/a');
-  assert.deepEqual(stats.dropped_by_reason, { exclude_domains: 1 });
+  assert.equal(planFor('linkup').params.fromDate, undefined);
+  assert.equal(planFor('linkup').params.toDate, '2024-02-29');
+  assert.equal(planFor('linkup').dateCheck, 'exactDay');
+
+  // Extreme date 9999-12-31 cannot shift +1 for Perplexity/Tavily
+  const extremeReq = makeRequest([
+    '--provider',
+    'perplexity,tavily,exa',
+    '--search',
+    'extreme',
+    '--between',
+    '9999-12-31,9999-12-31',
+  ]);
+  const entries = prepareBatch(extremeReq, allKeysConfig());
+  const byId = new Map(entries.map((e) => [e.provider, e]));
+  const pplxEntry = byId.get('perplexity');
+  assert.equal(pplxEntry?.kind, 'skipped');
+  assert.equal(byId.get('tavily')?.kind, 'skipped');
+  assert.equal(byId.get('exa')?.kind, 'ready');
+  if (pplxEntry?.kind === 'skipped' && pplxEntry.outcome.status === 'skipped') {
+    assert.equal(pplxEntry.outcome.skip.reason, 'date_range_unrepresentable');
+  }
 });
 
-test('native new providers validate request_id, reject non-200 2xx/redirects, and hide upstream errors', async (t) => {
-  const nativeProviders = [
-    { name: 'Epochal', provider: epochal },
-    { name: 'Parallel', provider: parallel },
-    { name: 'You.com', provider: you },
-    { name: 'TinyFish', provider: tinyfish },
-    { name: 'Linkup', provider: linkup },
+test('D4: scoped CLI -> logical JSON preserves types, merges nested leaves, enforces scopes and protected paths', () => {
+  // Epochal: pure numeric query stays string, repeated arrays preserve order
+  const epochalReq = makeRequest([
+    '--provider',
+    'epochal',
+    '--search',
+    '123',
+    '--limit',
+    '3',
+    '--epochal.languages',
+    'zh',
+    '--epochal.languages',
+    'en',
+    '--epochal.categories',
+    'news',
+  ]);
+  const epochalDesc = getWebProvider('epochal');
+  const epochalExtra = epochalDesc.web.decode(epochalReq.scoped.get('epochal') ?? [], 'single');
+  const epochalPlan = epochalDesc.web.plan(epochalReq.common, epochalExtra, 1);
+  assert.equal(epochalPlan.ready, true);
+  assert.deepEqual(epochalPlan.plan.params, {
+    query: '123',
+    num_results: 3,
+    languages: ['zh', 'en'],
+    categories: ['news'],
+    include_text: false,
+    max_snippet_characters: 1000,
+  });
+
+  // Exa: nested leaf merge
+  const exaReq = makeRequest([
+    '--provider',
+    'exa',
+    '--search',
+    'web',
+    '--exa.contents.highlights',
+    'false',
+    '--exa.contents.text',
+    'true',
+  ]);
+  const exaDesc = getWebProvider('exa');
+  const exaExtra = exaDesc.web.decode(exaReq.scoped.get('exa') ?? [], 'single');
+  const exaPlan = exaDesc.web.plan(exaReq.common, exaExtra, 1);
+  assert.equal(exaPlan.ready, true);
+  assert.deepEqual(exaPlan.plan.params, {
+    query: 'web',
+    numResults: 5,
+    type: 'auto',
+    contents: { highlights: false, text: true },
+  });
+
+  // Protected path rejected even if --limit not explicitly passed
+  const protectedReq = makeRequest([
+    '--provider',
+    'exa',
+    '--search',
+    'web',
+    '--exa.numResults',
+    '10',
+  ]);
+  assert.throws(() => prepareBatch(protectedReq, allKeysConfig()), PreflightError);
+
+  // Named fusion allows safe params (--you.country) and leaves exa untouched
+  const namedReq = makeRequest([
+    '--provider',
+    'exa,you',
+    '--search',
+    'policy',
+    '--you.country',
+    'CN',
+  ]);
+  assert.doesNotThrow(() => prepareBatch(namedReq, allKeysConfig()));
+
+  // Named fusion rejects single-only paid/text params (--exa.contents.text)
+  const unsafeNamedReq = makeRequest([
+    '--provider',
+    'exa,you',
+    '--search',
+    'policy',
+    '--exa.contents.text',
+    'true',
+  ]);
+  assert.throws(() => prepareBatch(unsafeNamedReq, allKeysConfig()), PreflightError);
+
+  // all rejects any scoped param
+  assert.throws(
+    () => makeRequest(['--provider', 'all', '--search', 'policy', '--you.country', 'CN']),
+    PreflightError,
+  );
+
+  // Unselected provider scoped param rejected
+  assert.throws(
+    () => makeRequest(['--provider', 'exa', '--search', 'policy', '--you.country', 'CN']),
+    PreflightError,
+  );
+
+  // Bare unknown flags rejected
+  assert.throws(
+    () => makeRequest(['--provider', 'exa', '--search', 'policy', '--numResults', '5']),
+    PreflightError,
+  );
+});
+
+test('domains: repeated flags and JSON arrays, Brave 400-char boundary, TinyFish 1000-char CSV boundary', () => {
+  const reqRepeat = makeRequest([
+    '--provider',
+    'brave,tinyfish',
+    '--search',
+    'release',
+    '--include_domains',
+    'nodejs.org',
+    '--include_domains',
+    'python.org',
+  ]);
+  assert.deepEqual(reqRepeat.common.domains.include, ['nodejs.org', 'python.org']);
+
+  // Mixing JSON array and repeat fails
+  assert.throws(
+    () =>
+      makeRequest([
+        '--provider',
+        'exa',
+        '--search',
+        'release',
+        '--include_domains',
+        '["nodejs.org"]',
+        '--include_domains',
+        'python.org',
+      ]),
+    PreflightError,
+  );
+
+  // Brave <= 400 vs > 400
+  const braveDesc = getWebProvider('brave');
+  const shortPlan = braveDesc.web.plan(reqRepeat.common, braveDesc.web.decode([], 'single'), 1);
+  assert.equal(shortPlan.ready, true);
+  assert.equal(shortPlan.plan.params.q, 'release (site:nodejs.org OR site:python.org)');
+
+  const longQuery = 'a'.repeat(390);
+  const longReq = makeRequest([
+    '--provider',
+    'brave',
+    '--search',
+    longQuery,
+    '--include_domains',
+    'nodejs.org',
+  ]);
+  const longPlan = braveDesc.web.plan(longReq.common, braveDesc.web.decode([], 'single'), 1);
+  assert.equal(longPlan.ready, true);
+  assert.equal(longPlan.plan.params.q, longQuery);
+});
+
+test('D5: 3-state unified response v2 (ok / failed / skipped) and secret-safe HTTP error handling', async () => {
+  const cfg = configFrom({
+    PLATYPUS_EXA_API_KEY: 'sk-super-secret-exa-1234567890',
+    PLATYPUS_TAVILY_API_KEY: 'tvly-super-secret-tavily-1234567890',
+    // brave intentionally unconfigured
+  });
+
+  const req = makeRequest(['--provider', 'exa,tavily,brave', '--search', 'typescript'], cfg);
+  let calls = 0;
+  const mockFetch: typeof fetch = async (input) => {
+    calls++;
+    const url = String(input);
+    if (url.includes('exa.ai')) {
+      return jsonResponse({ results: [] }, 200);
+    }
+    if (url.includes('tavily.com')) {
+      return new Response('secret leak tvly-super-secret-tavily-1234567890', {
+        status: 401,
+        headers: { 'x-request-id': 'req-tav-401' },
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+
+  const res: UnifiedResponseDTO = await searchService.search(req, cfg, mockFetch);
+  assert.equal(calls, 2); // brave skipped without network call
+  assert.equal(res.schema_version, 2);
+  assert.equal(res.mode, 'fusion');
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.successful_providers, ['exa']);
+  assert.equal(res.failures.length, 1);
+  assert.equal(res.failures[0]?.provider, 'tavily');
+  assert.equal(res.failures[0]?.kind, 'http_error');
+  assert.equal(res.failures[0]?.http_status, 401);
+  assert.equal(res.failures[0]?.reason, 'HTTP 401; request_id=req-tav-401');
+  assert.equal(JSON.stringify(res).includes('tvly-super-secret'), false);
+  assert.deepEqual(res.skipped, [{ provider: 'brave', reason: 'not_configured' }]);
+  assert.equal(res.ai.status, 'disabled');
+  assert.equal(res.ai_error_log, null);
+  assert.equal('used_provider' in res, false);
+});
+
+test('all unconfigured returns ok=false, 11 skipped, 0 failures, 0 network requests', async () => {
+  const emptyCfg = configFrom({});
+  const req = makeRequest(['--provider', 'all', '--search', 'hello'], emptyCfg);
+  let calls = 0;
+  const mockFetch: typeof fetch = async () => {
+    calls++;
+    return jsonResponse({});
+  };
+  const res = await searchService.search(req, emptyCfg, mockFetch);
+  assert.equal(calls, 0);
+  assert.equal(res.ok, false);
+  assert.equal(res.successful_providers.length, 0);
+  assert.equal(res.failures.length, 0);
+  assert.equal(res.skipped.length, 11);
+  assert.equal(res.ai.status, 'disabled');
+});
+
+test('RRF fusion, canonical URL dedup, and max_per_host accounting conservation', async () => {
+  const cfg = allKeysConfig();
+  const req = makeRequest(
+    ['--provider', 'exa,tavily', '--search', 'rrf', '--limit', '5', '--max_per_host', '1'],
+    cfg,
+  );
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('exa.ai')) {
+      return jsonResponse({
+        results: [
+          { url: 'https://example.com/a?utm_source=x', title: 'Page A', highlights: ['Exa A'] },
+          { url: 'https://example.com/a#section', title: 'Page A dup', highlights: ['Exa A dup'] },
+        ],
+      });
+    }
+    return jsonResponse({
+      results: [
+        { url: 'https://example.com/b', title: 'Page B', content: 'Tavily B' },
+        { url: 'https://example.com/a', title: 'Page A', content: 'Tavily A' },
+      ],
+    });
+  };
+
+  const res = await searchService.search(req, cfg, mockFetch);
+  assert.equal(res.ok, true);
+  assert.equal(res.unique_candidates, 2);
+  // /a has votes from exa (rank 1, coef 1.5 -> 1.5/61) + tavily (rank 2, coef 1.0 -> 1.0/62)
+  // /b has vote from tavily (rank 1, coef 1.0 -> 1.0/61), blocked by max_per_host=1
+  assert.equal(res.results.length, 1);
+  assert.equal(res.results[0]?.url, 'https://example.com/a?utm_source=x');
+  assert.deepEqual(res.results[0]?.providers, ['exa', 'tavily']);
+  assert.deepEqual(res.results[0]?.source_ranks, { exa: 1, tavily: 2 });
+  const expectedScore = 1.5 / 61 + 1.0 / 62;
+  assert.ok(Math.abs((res.results[0]?.score ?? 0) - expectedScore) < 1e-12);
+
+  // Conservation check: received = accepted + duplicates + filtered
+  for (const id of ['exa', 'tavily'] as const) {
+    const st = res.providers[id];
+    assert.ok(st);
+    assert.equal(st.received, st.accepted + st.duplicates + st.filtered);
+    const sumDropped = Object.values(st.dropped_by_reason).reduce((a, b) => a + b, 0);
+    assert.equal(st.filtered, sumDropped);
+  }
+
+  // Canonical URL preserves signed queries and hash routes
+  assert.equal(
+    canonicalUrl(new URL('https://cdn.example.com/f?utm_source=a&sig=xyz&b=1#/route')),
+    'https://cdn.example.com/f?utm_source=a&sig=xyz&b=1#/route',
+  );
+  assert.equal(
+    canonicalUrl(new URL('https://example.com/p?utm_medium=cpc&id=42#top')),
+    'https://example.com/p?id=42',
+  );
+});
+
+test('D6 + Task2 + F1/F2/F3: AI cleaning sends snippets only (no rank), validates strictly, redacts secrets, and survives log I/O failure', async () => {
+  type MockMode =
+    | 'ok'
+    | 'ok_sse'
+    | 'http400_leak'
+    | 'http400_short_secret'
+    | 'http200_error'
+    | 'object_extra_field'
+    | 'added_url'
+    | 'truncated_url'
+    | 'case_changed_url'
+    | 'relative_md_link'
+    | 'preserved_url'
+    | 'wrong_count';
+  let mode: MockMode = 'ok';
+  let lastRequestBody = '';
+
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      lastRequestBody = body;
+      if (mode === 'http400_leak') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 'bad_req_400',
+              message: 'upstream boom with sk-ai-secret-9999999999',
+              api_key: 'other-secret-placeholder-xyz',
+              other_provider: 'exa-secret-placeholder-abc',
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === 'http400_short_secret') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 'short_err',
+              message: 'short key q7z and ED leaked here',
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === 'http200_error') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: 'quota exceeded',
+              code: 'rate_limit_429',
+              type: 'billing_error',
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === 'ok_sse') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: { role: 'assistant', content: '["Clean A",' } }],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: { content: '"Clean C"]' }, finish_reason: 'stop' }],
+          })}\n\n`,
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      let content: unknown;
+      if (mode === 'ok') {
+        content = ['Clean A', 'Clean C'];
+      } else if (mode === 'object_extra_field') {
+        content = [
+          { rank: 1, cleaned_snippet: 'Clean A', extra: true },
+          { rank: 3, cleaned_snippet: 'Clean C' },
+        ];
+      } else if (mode === 'added_url') {
+        content = ['Clean A https://injected.example.com/evil', 'Clean C'];
+      } else if (mode === 'truncated_url') {
+        content = ['See https://site.test/CaseSensitive', 'Clean C'];
+      } else if (mode === 'case_changed_url') {
+        content = ['See https://site.test/casesensitive/path', 'Clean C'];
+      } else if (mode === 'relative_md_link') {
+        content = ['See [download](path)', 'Clean C'];
+      } else if (mode === 'preserved_url') {
+        content = ['See https://SITE.TEST/CaseSensitive/path', 'Clean C'];
+      } else {
+        content = ['Only one'];
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: JSON.stringify(content) },
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const aiCfg = allKeysConfig({
+    PLATYPUS_EXA_API_KEY: 'exa-secret-placeholder-abc',
+    PLATYPUS_AI_FORMAT: 'openai',
+    PLATYPUS_AI_API_KEY: 'sk-ai-secret-9999999999',
+    PLATYPUS_AI_MODEL: 'mock-cleaner',
+    PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+    PLATYPUS_AI_TIMEOUT: '10',
+  });
+
+  const searchMockFetch: typeof fetch = async () =>
+    jsonResponse({
+      results: [
+        { url: 'https://example.com/a', title: 'Title A', highlights: ['Raw noisy snippet A'] },
+        { url: 'https://example.com/b', title: 'Title B', highlights: [] },
+        { url: 'https://example.com/c', title: 'Title C', highlights: ['Raw noisy snippet C'] },
+      ],
+    });
+
+  try {
+    // 1. Success path: ONLY snippets JSON array sent (no query, no rank, no metadata) in both JSON and SSE
+    mode = 'ok';
+    const queryMarker = 'UNIQUE_QUERY_MARKER_98765';
+    const reqOk = makeRequest(['--provider', 'exa', '--search', queryMarker], aiCfg, {
+      aiEnabled: true,
+    });
+    const resOk = await searchService.search(reqOk, aiCfg, searchMockFetch);
+    assert.equal(resOk.ok, true);
+    assert.equal(resOk.ai.status, 'ok');
+    assert.equal(resOk.ai.reason, null);
+    assert.equal(resOk.ai_error_log, null);
+    assert.equal(resOk.results[0]?.snippet, 'Raw noisy snippet A');
+    assert.equal(resOk.results[0]?.cleaned_snippet, 'Clean A');
+    assert.equal(resOk.results[1]?.snippet, null);
+    assert.equal(resOk.results[1]?.cleaned_snippet, undefined);
+    assert.equal(resOk.results[2]?.snippet, 'Raw noisy snippet C');
+    assert.equal(resOk.results[2]?.cleaned_snippet, 'Clean C');
+
+    const sentPayload = JSON.parse(lastRequestBody) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    const systemMsg = sentPayload.messages.find((m) => m.role === 'system')?.content ?? '';
+    const userMsg = sentPayload.messages.find((m) => m.role === 'user')?.content ?? '';
+    assert.equal(systemMsg.includes(queryMarker), false);
+    assert.equal(userMsg.includes(queryMarker), false);
+    assert.equal(userMsg, JSON.stringify(['Raw noisy snippet A', 'Raw noisy snippet C']));
+
+    // SSE streaming mode also sends ONLY snippets JSON array without query
+    mode = 'ok_sse';
+    const sseCfg = allKeysConfig({
+      PLATYPUS_EXA_API_KEY: 'exa-secret-placeholder-abc',
+      PLATYPUS_AI_FORMAT: 'openai',
+      PLATYPUS_AI_API_KEY: 'sk-ai-secret-9999999999',
+      PLATYPUS_AI_MODEL: 'mock-cleaner',
+      PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      PLATYPUS_AI_TIMEOUT: '10',
+      PLATYPUS_AI_STREAMBLE: 'true',
+    });
+    const resSse = await searchService.search(reqOk, sseCfg, searchMockFetch);
+    assert.equal(resSse.ok, true);
+    assert.equal(resSse.ai.status, 'ok');
+    assert.equal(resSse.results[0]?.cleaned_snippet, 'Clean A');
+    const ssePayload = JSON.parse(lastRequestBody) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    assert.equal(
+      ssePayload.messages.find((m) => m.role === 'user')?.content,
+      JSON.stringify(['Raw noisy snippet A', 'Raw noisy snippet C']),
+    );
+    assert.equal(lastRequestBody.includes(queryMarker), false);
+
+    // 1b. F2: Short (2-3 char) configured secrets are redacted without corrupting [REDACTED]
+    mode = 'http400_short_secret';
+    const shortSecretCfg = allKeysConfig({
+      PLATYPUS_EXA_API_KEY: 'q7z',
+      PLATYPUS_TAVILY_API_KEY: 'ED',
+      PLATYPUS_AI_FORMAT: 'openai',
+      PLATYPUS_AI_API_KEY: 'k9m2',
+      PLATYPUS_AI_MODEL: 'mock-cleaner',
+      PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      PLATYPUS_AI_TIMEOUT: '10',
+    });
+    const resShortLeak = await searchService.search(reqOk, shortSecretCfg, searchMockFetch);
+    assert.equal(resShortLeak.ai.status, 'failed');
+    assert.ok(resShortLeak.ai_error_log);
+    const shortLeakLog = await readFile(resShortLeak.ai_error_log, 'utf8');
+    assert.equal(shortLeakLog.includes('q7z'), false);
+    assert.equal(shortLeakLog.includes(' and ED '), false);
+    assert.equal(shortLeakLog.includes('[REDACTED]'), true);
+    assert.equal(shortLeakLog.includes('[R[REDACTED]'), false);
+    await rm(resShortLeak.ai_error_log, { force: true });
+
+    // 1c. F3: URL link target checks reject truncated URL, case-changed path, and relative markdown links
+    const urlMockFetch: typeof fetch = async () =>
+      jsonResponse({
+        results: [
+          {
+            url: 'https://example.com/a',
+            title: 'Title A',
+            highlights: ['See https://site.test/CaseSensitive/path for full details'],
+          },
+          { url: 'https://example.com/c', title: 'Title C', highlights: ['Raw noisy snippet C'] },
+        ],
+      });
+    for (const badUrlMode of ['truncated_url', 'case_changed_url', 'relative_md_link'] as const) {
+      mode = badUrlMode;
+      const resBadUrl = await searchService.search(reqOk, aiCfg, urlMockFetch);
+      assert.equal(resBadUrl.ok, true);
+      assert.equal(resBadUrl.ai.status, 'failed');
+      assert.equal(resBadUrl.ai.reason, 'ai_invalid_output');
+      assert.equal(resBadUrl.results[0]?.cleaned_snippet, undefined);
+      assert.ok(resBadUrl.ai_error_log);
+      await rm(resBadUrl.ai_error_log, { force: true });
+    }
+    mode = 'preserved_url';
+    const resPreservedUrl = await searchService.search(reqOk, aiCfg, urlMockFetch);
+    assert.equal(resPreservedUrl.ok, true);
+    assert.equal(resPreservedUrl.ai.status, 'ok');
+    assert.equal(
+      resPreservedUrl.results[0]?.cleaned_snippet,
+      'See https://SITE.TEST/CaseSensitive/path',
+    );
+
+    // 2. F2: HTTP 400 with AI key, other provider key, and JSON "api_key" field -> all redacted
+    mode = 'http400_leak';
+    const resLeak = await searchService.search(reqOk, aiCfg, searchMockFetch);
+    assert.equal(resLeak.ok, true);
+    assert.equal(resLeak.ai.status, 'failed');
+    assert.equal(resLeak.ai.reason, 'ai_upstream_http_error');
+    assert.ok(resLeak.ai_error_log);
+    const leakLog = await readFile(resLeak.ai_error_log, 'utf8');
+    assert.match(leakLog, /^\d{4}-\d{2}-\d{2}T.+ : ai-clean\(mock-cleaner\) : .+$/mu);
+    assert.equal(leakLog.includes('sk-ai-secret-9999999999'), false);
+    assert.equal(leakLog.includes('other-secret-placeholder-xyz'), false);
+    assert.equal(leakLog.includes('exa-secret-placeholder-abc'), false);
+    assert.equal(leakLog.includes('bad_req_400'), true);
+    await rm(resLeak.ai_error_log, { force: true });
+
+    // 3. F3: HTTP 200 carrying structured error object preserves code/type
+    mode = 'http200_error';
+    const res200Err = await searchService.search(reqOk, aiCfg, searchMockFetch);
+    assert.equal(res200Err.ai.status, 'failed');
+    assert.equal(res200Err.ai.reason, 'ai_upstream_error');
+    assert.ok(res200Err.ai_error_log);
+    const err200Log = await readFile(res200Err.ai_error_log, 'utf8');
+    assert.equal(err200Log.includes('rate_limit_429'), true);
+    assert.equal(err200Log.includes('billing_error'), true);
+    await rm(res200Err.ai_error_log, { force: true });
+
+    // 4. F3: Reject objects / extra fields, newly added URLs, and count mismatch
+    for (const invalidMode of ['object_extra_field', 'added_url', 'wrong_count'] as const) {
+      mode = invalidMode;
+      const resInv = await searchService.search(reqOk, aiCfg, searchMockFetch);
+      assert.equal(resInv.ok, true);
+      assert.equal(resInv.ai.status, 'failed');
+      assert.equal(resInv.ai.reason, 'ai_invalid_output');
+      assert.equal(resInv.results[0]?.cleaned_snippet, undefined);
+      assert.ok(resInv.ai_error_log);
+      await rm(resInv.ai_error_log, { force: true });
+    }
+
+    // 5. F3: Invalid --ai-timeout 0 classifies as ai_config_error, NOT ai_timeout
+    const reqBadTimeout = makeRequest(['--provider', 'exa', '--search', 'clean'], aiCfg, {
+      aiEnabled: true,
+      aiTimeoutRaw: '0',
+    });
+    const resBadTimeout = await searchService.search(reqBadTimeout, aiCfg, searchMockFetch);
+    assert.equal(resBadTimeout.ok, true);
+    assert.equal(resBadTimeout.ai.status, 'failed');
+    assert.equal(resBadTimeout.ai.reason, 'ai_config_error');
+    if (resBadTimeout.ai_error_log) await rm(resBadTimeout.ai_error_log, { force: true });
+
+    // 6. F1: Unwritable TMPDIR (regular file -> ENOTDIR) must NOT lose search results
+    const tmpSandbox = await mkdtemp(join(tmpdir(), 'platypus-f1-'));
+    const blockingFile = join(tmpSandbox, 'not-a-dir');
+    await writeFile(blockingFile, 'block', 'utf8');
+    const prevTmp = process.env.TMPDIR;
+    process.env.TMPDIR = blockingFile;
+    try {
+      mode = 'http400_leak';
+      const resNoLog = await searchService.search(reqOk, aiCfg, searchMockFetch);
+      assert.equal(resNoLog.ok, true);
+      assert.equal(resNoLog.results.length, 3);
+      assert.equal(resNoLog.results[0]?.snippet, 'Raw noisy snippet A');
+      assert.equal(resNoLog.ai.status, 'failed');
+      assert.equal(resNoLog.ai_error_log, null);
+    } finally {
+      if (prevTmp === undefined) Reflect.deleteProperty(process.env, 'TMPDIR');
+      else process.env.TMPDIR = prevTmp;
+      await rm(tmpSandbox, { recursive: true, force: true });
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('F2 + F4 + F5 + F6: request_id redaction, cross-field/date validation, invalid base URL request_error, Exa deep/userLocation, and immutable stats', async () => {
+  // F2: X-Request-ID containing a configured API key must not leak into failure reason
+  const secretKey = 'exa-secret-reqid-placeholder';
+  const cfgLeak = configFrom({ PLATYPUS_EXA_API_KEY: secretKey });
+  const reqLeak = makeRequest(['--provider', 'exa', '--search', 'test'], cfgLeak);
+  const resLeak = await searchService.search(
+    reqLeak,
+    cfgLeak,
+    async () => new Response('denied', { status: 403, headers: { 'X-Request-ID': secretKey } }),
+  );
+  assert.equal(resLeak.ok, false);
+  assert.equal(resLeak.failures[0]?.reason, 'HTTP 403');
+  assert.equal(JSON.stringify(resLeak).includes(secretKey), false);
+
+  // F2: Short (3-char) configured secret in X-Request-ID header must also be redacted
+  const shortSecret = 'q7z';
+  const cfgShort = configFrom({ PLATYPUS_EXA_API_KEY: shortSecret });
+  const reqShort = makeRequest(['--provider', 'exa', '--search', 'test'], cfgShort);
+  const resShort = await searchService.search(
+    reqShort,
+    cfgShort,
+    async () => new Response('denied', { status: 403, headers: { 'X-Request-ID': 'req-q7z-1' } }),
+  );
+  assert.equal(resShort.ok, false);
+  assert.equal(resShort.failures[0]?.reason, 'HTTP 403');
+  assert.equal(resShort.providers.exa?.reason, 'HTTP 403');
+  assert.equal(JSON.stringify(resShort).includes(shortSecret), false);
+
+  // F4 / D4: Exa supports --exa.type deep in single mode, but rejects --exa.type in multi-provider mode
+  const exaDeepReq = makeRequest([
+    '--provider',
+    'exa',
+    '--search',
+    'deep test',
+    '--exa.type',
+    'deep',
+    '--exa.userLocation',
+    'US',
+    '--exa.category',
+    'people',
+  ]);
+  const exaDesc = getWebProvider('exa');
+  const exaExtra = exaDesc.web.decode(exaDeepReq.scoped.get('exa') ?? [], 'single');
+  const exaPlan = exaDesc.web.plan(exaDeepReq.common, exaExtra, 1);
+  assert.equal(exaPlan.ready, true);
+  assert.equal(exaPlan.plan.params.type, 'deep');
+  assert.equal(exaPlan.plan.params.userLocation, 'US');
+  assert.equal(exaPlan.plan.params.category, 'people');
+
+  const exaMultiDeepReq = makeRequest([
+    '--provider',
+    'exa,tavily',
+    '--search',
+    'deep multi',
+    '--exa.type',
+    'deep',
+  ]);
+  assert.throws(() => prepareBatch(exaMultiDeepReq, allKeysConfig()), PreflightError);
+
+  // F6 type-level check: provider-bound E & P reject cross-provider extra and plan (including structurally similar Tavily vs Perplexity)
+  const tavilyDesc = getWebProvider('tavily');
+  const perplexityDesc = getWebProvider('perplexity');
+  const tavilyExtra = tavilyDesc.web.decode([], 'single');
+  const tavilyPlanRes = tavilyDesc.web.plan(exaDeepReq.common, tavilyExtra, 1);
+  assert.equal(tavilyPlanRes.ready, true);
+  const _typeCheckCrossParams = (ctx: Parameters<typeof exaDesc.web.buildRequest>[1]) => {
+    // @ts-expect-error Tavily plan must not be assignable to Exa buildRequest
+    const _a = exaDesc.web.buildRequest(tavilyPlanRes.plan, ctx);
+    // @ts-expect-error Tavily plan must not be assignable to structurally similar Perplexity buildRequest
+    const _b = perplexityDesc.web.buildRequest(tavilyPlanRes.plan, ctx);
+    // @ts-expect-error Tavily decoded extra must not be assignable to Exa plan
+    const _c = exaDesc.web.plan(exaDeepReq.common, tavilyExtra, 1);
+    // @ts-expect-error Tavily decoded extra must not be assignable to Perplexity plan
+    const _d = perplexityDesc.web.plan(exaDeepReq.common, tavilyExtra, 1);
+    // @ts-expect-error mergeProviderParams must reject cross-provider extra without union inference
+    const _e = mergeProviderParams('exa', exaDesc.options, {}, {}, tavilyExtra);
+    // @ts-expect-error mergeProviderParams must reject explicit union widening with single-provider extra
+    const _f = mergeProviderParams<'exa' | 'tavily'>('exa', exaDesc.options, {}, {}, tavilyExtra);
+    return [_a, _b, _c, _d, _e, _f];
+  };
+  assert.equal(typeof _typeCheckCrossParams, 'function');
+
+  // F5: Tavily days requires topic=news
+  const badTavilyDays = makeRequest([
+    '--provider',
+    'tavily',
+    '--search',
+    'news',
+    '--tavily.topic',
+    'general',
+    '--tavily.days',
+    '3',
+  ]);
+  assert.throws(() => prepareBatch(badTavilyDays, allKeysConfig()), PreflightError);
+
+  // F5: Perplexity last_updated_after_filter rejects invalid calendar date even when unconfigured
+  const badPplxDate = makeRequest(
+    [
+      '--provider',
+      'perplexity',
+      '--search',
+      'date',
+      '--perplexity.last_updated_after_filter',
+      '02/31/2024',
+    ],
+    configFrom({}),
+  );
+  assert.throws(() => prepareBatch(badPplxDate, configFrom({})), PreflightError);
+
+  // F5: Invalid base URL for Exa, Tavily, Brave classifies as request_error with http_status=null and 0 fetches
+  const badBaseCfg = allKeysConfig({
+    PLATYPUS_EXA_BASE_URL: 'not a valid url',
+    PLATYPUS_TAVILY_BASE_URL: 'ftp://invalid.example.com',
+    PLATYPUS_BRAVE_BASE_URL: '://bad',
+  });
+  const badBaseReq = makeRequest(['--provider', 'exa,tavily,brave', '--search', 'url'], badBaseCfg);
+  let fetchCount = 0;
+  const badBaseRes = await searchService.search(badBaseReq, badBaseCfg, async () => {
+    fetchCount++;
+    return jsonResponse({ results: [] });
+  });
+  assert.equal(fetchCount, 0);
+  assert.equal(badBaseRes.failures.length, 3);
+  for (const f of badBaseRes.failures) {
+    assert.equal(f.kind, 'request_error');
+    assert.equal(f.http_status, null);
+  }
+
+  // F6: Provider stats snapshot (including time object) is deeply frozen/immutable
+  const okRes = await searchService.search(
+    makeRequest(['--provider', 'exa', '--search', 'immut', '--between', '2024-10-29,2024-10-29']),
+    allKeysConfig(),
+    async () => jsonResponse({ results: [{ url: 'https://example.com/1', title: 'T1' }] }),
+  );
+  assert.equal(Object.isFrozen(okRes.providers.exa), true);
+  assert.equal(Object.isFrozen(okRes.providers.exa?.dropped_by_reason), true);
+  assert.equal(typeof okRes.providers.exa?.time, 'object');
+  assert.equal(Object.isFrozen(okRes.providers.exa?.time), true);
+  assert.throws(() => {
+    (okRes.providers.exa?.time as Record<string, string>).startPublishedDate = 'mutated';
+  }, TypeError);
+});
+
+test('Refactor3: F2 field-name overlap & model label redaction, F3 comma/paren/ref links, special provider content extraction', async () => {
+  type R3Mode =
+    | 'http400_field_overlap'
+    | 'http200_field_overlap'
+    | 'http200_model_label'
+    | 'comma_after'
+    | 'comma_before'
+    | 'comma_same'
+    | 'paren_title_link'
+    | 'ref_style_link';
+  let mode: R3Mode = 'http400_field_overlap';
+
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (mode === 'http400_field_overlap') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: 'auth failed',
+              api_key: 'indep-random-api-val-7711',
+              token: 'indep-random-tok-val-8822',
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === 'http200_field_overlap') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 'invalid_auth',
+              api_key: 'indep-random-api-val-7711',
+              token: 'indep-random-tok-val-8822',
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === 'http200_model_label') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'bad_model', message: 'model error' } }));
+        return;
+      }
+      let content: string[];
+      if (mode === 'comma_after') {
+        content = ['See https://site.test/t?tags=a,c', 'Clean C'];
+      } else if (mode === 'comma_before') {
+        content = ['See https://site.test/t?tags=x,b', 'Clean C'];
+      } else if (mode === 'comma_same') {
+        content = ['See https://site.test/t?tags=a,b', 'Clean C'];
+      } else if (mode === 'paren_title_link') {
+        content = ['[下载](/new (标题))', 'Clean C'];
+      } else {
+        content = ['[下载][doc]\n\n[doc]: /new', 'Clean C'];
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: JSON.stringify(content) },
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  const snippetFetch: typeof fetch = async () =>
+    jsonResponse({
+      results: [
+        {
+          url: 'https://example.com/a',
+          title: 'Title A',
+          highlights: ['See https://site.test/t?tags=a,b for tag details and full info'],
+        },
+        { url: 'https://example.com/c', title: 'Title C', highlights: ['Raw noisy snippet C'] },
+      ],
+    });
+
+  try {
+    // F2-a: 2-char and 1-char secrets overlapping sensitive field names ("pi" in api_key, "k" in token/api_key)
+    const overlapCfg = allKeysConfig({
+      PLATYPUS_BRAVE_API_KEY: 'pi',
+      PLATYPUS_YOU_API_KEY: 'k',
+      PLATYPUS_TAVILY_API_KEY: 'ED',
+      PLATYPUS_AI_FORMAT: 'openai',
+      PLATYPUS_AI_API_KEY: 'ai-key-r3-placeholder',
+      PLATYPUS_AI_MODEL: 'mock-cleaner',
+      PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      PLATYPUS_AI_TIMEOUT: '10',
+    });
+    const reqOverlap = makeRequest(['--provider', 'exa', '--search', 'overlap'], overlapCfg, {
+      aiEnabled: true,
+    });
+    for (const errMode of ['http400_field_overlap', 'http200_field_overlap'] as const) {
+      mode = errMode;
+      const resErr = await searchService.search(reqOverlap, overlapCfg, snippetFetch);
+      assert.equal(resErr.ai.status, 'failed');
+      assert.ok(resErr.ai_error_log);
+      const logLine = await readFile(resErr.ai_error_log, 'utf8');
+      assert.equal(logLine.includes('indep-random-api-val-7711'), false);
+      assert.equal(logLine.includes('indep-random-tok-val-8822'), false);
+      assert.equal(logLine.includes('[REDACTED]'), true);
+      assert.equal(logLine.includes('[R[REDACTED]'), false);
+      await rm(resErr.ai_error_log, { force: true });
+    }
+
+    // F2-b: Model label containing a configured long secret is redacted in the full log line
+    mode = 'http200_model_label';
+    const longSecret = 'exa-long-secret-model-leak-998877';
+    const modelLeakCfg = allKeysConfig({
+      PLATYPUS_EXA_API_KEY: longSecret,
+      PLATYPUS_AI_FORMAT: 'openai',
+      PLATYPUS_AI_API_KEY: 'ai-key-r3-placeholder',
+      PLATYPUS_AI_MODEL: `custom-${longSecret}-v1`,
+      PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      PLATYPUS_AI_TIMEOUT: '10',
+    });
+    const reqModelLeak = makeRequest(['--provider', 'exa', '--search', 'model'], modelLeakCfg, {
+      aiEnabled: true,
+    });
+    const resModelLeak = await searchService.search(reqModelLeak, modelLeakCfg, snippetFetch);
+    assert.equal(resModelLeak.ai.status, 'failed');
+    assert.ok(resModelLeak.ai_error_log);
+    const modelLogLine = await readFile(resModelLeak.ai_error_log, 'utf8');
+    assert.equal(modelLogLine.includes(longSecret), false);
+    assert.match(modelLogLine, /ai-clean\(custom-\[REDACTED\]-v1\)/u);
+    await rm(resModelLeak.ai_error_log, { force: true });
+
+    // F3: Comma-separated query params, parenthesized title links, and reference-style links
+    const aiCfg = allKeysConfig({
+      PLATYPUS_AI_FORMAT: 'openai',
+      PLATYPUS_AI_API_KEY: 'ai-key-r3-placeholder',
+      PLATYPUS_AI_MODEL: 'mock-cleaner',
+      PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      PLATYPUS_AI_TIMEOUT: '10',
+    });
+    const reqLinks = makeRequest(['--provider', 'exa', '--search', 'links'], aiCfg, {
+      aiEnabled: true,
+    });
+    for (const badMode of [
+      'comma_after',
+      'comma_before',
+      'paren_title_link',
+      'ref_style_link',
+    ] as const) {
+      mode = badMode;
+      const resBad = await searchService.search(reqLinks, aiCfg, snippetFetch);
+      assert.equal(resBad.ok, true);
+      assert.equal(resBad.ai.status, 'failed');
+      assert.equal(resBad.ai.reason, 'ai_invalid_output');
+      assert.equal(resBad.results[0]?.cleaned_snippet, undefined);
+      assert.ok(resBad.ai_error_log);
+      await rm(resBad.ai_error_log, { force: true });
+    }
+    mode = 'comma_same';
+    const resGood = await searchService.search(reqLinks, aiCfg, snippetFetch);
+    assert.equal(resGood.ok, true);
+    assert.equal(resGood.ai.status, 'ok');
+    assert.equal(resGood.results[0]?.cleaned_snippet, 'See https://site.test/t?tags=a,b');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  // Special providers (zhihu & doubao): extractCleanableContent strips metadata, query, rank, requestId
+  const zhihu = getSpecialProvider('zhihu');
+  const zhihuRaw = JSON.stringify({
+    id: 'chatcmpl-meta-id-123',
+    model: 'zhida-fast-1p5',
+    query: 'ZHIHU_QUERY_MARKER',
+    rank: 99,
+    choices: [{ index: 0, message: { role: 'assistant', content: '知乎正文回答内容' } }],
+    usage: { total_tokens: 42 },
+  });
+  const zhihuCleanable = zhihu.extractCleanableContent(zhihuRaw);
+  assert.equal(zhihuCleanable, '知乎正文回答内容');
+  assert.equal(zhihuCleanable?.includes('ZHIHU_QUERY_MARKER'), false);
+  assert.equal(zhihuCleanable?.includes('chatcmpl-meta-id-123'), false);
+  assert.equal(zhihu.extractCleanableContent('{}'), null);
+
+  const doubao = getSpecialProvider('doubao');
+  const doubaoRaw = JSON.stringify({
+    ResponseMetadata: { RequestId: 'req-doubao-meta-999' },
+    query: 'DOUBAO_QUERY_MARKER',
+    rank: 77,
+    Result: {
+      ErrorCode: 0,
+      TotalDocCount: 10,
+      Documents: [
+        {
+          Rank: 1,
+          Snippet: [
+            {
+              Type: 'image',
+              Image: {
+                ImageUrl: 'https://img.example.test/pic.jpg',
+                Alt: '示例图片描述',
+                Width: 800,
+                Height: 600,
+              },
+            },
+          ],
+        },
+      ],
+    },
+  });
+  const doubaoCleanable = doubao.extractCleanableContent(doubaoRaw);
+  assert.ok(doubaoCleanable);
+  assert.equal(doubaoCleanable.includes('DOUBAO_QUERY_MARKER'), false);
+  assert.equal(doubaoCleanable.includes('req-doubao-meta-999'), false);
+  assert.equal(doubaoCleanable.includes('TotalDocCount'), false);
+  assert.equal(doubaoCleanable.includes('ErrorCode'), false);
+  assert.deepEqual(JSON.parse(doubaoCleanable), [
+    {
+      image_url: 'https://img.example.test/pic.jpg',
+      alt: '示例图片描述',
+      width: 800,
+      height: 600,
+    },
+  ]);
+  assert.equal(doubao.extractCleanableContent('{"Result":{"Documents":[]}}'), null);
+});
+
+test('Refactor4: F2 embedded JSON error redaction (HTTP 400 & 200), F3 balanced-paren URLs (JSON & SSE)', async () => {
+  type R4Case =
+    | 'http400_obj'
+    | 'http400_str'
+    | 'http200_obj'
+    | 'http200_str'
+    | 'paren_bare_keep'
+    | 'paren_bare_mod_inside'
+    | 'paren_bare_truncate'
+    | 'paren_bare_mod_prefix'
+    | 'paren_md_keep'
+    | 'paren_md_mod_after'
+    | 'paren_md_mod_prefix';
+
+  let currentCase: R4Case = 'http400_obj';
+  let useSse = false;
+  let indepApiKey = 'indep-r4-api-1111';
+  let indepToken = 'indep-r4-tok-2222';
+  const configuredControl = 'cfg-r4-control-9999';
+
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (
+        currentCase === 'http400_obj' ||
+        currentCase === 'http400_str' ||
+        currentCase === 'http200_obj' ||
+        currentCase === 'http200_str'
+      ) {
+        const sensitivePayload = {
+          api_key: indepApiKey,
+          token: indepToken,
+          detail: 'upstream_diag_ok',
+        };
+        const statusCode = currentCase.startsWith('http400') ? 400 : 200;
+        const message = currentCase.endsWith('_str')
+          ? JSON.stringify(sensitivePayload)
+          : sensitivePayload;
+        res.writeHead(statusCode, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              type: 'invalid_request_error',
+              code: 'bad_upstream_payload',
+              control: configuredControl,
+              message,
+            },
+          }),
+        );
+        return;
+      }
+
+      const contentMap: Record<
+        Exclude<R4Case, 'http400_obj' | 'http400_str' | 'http200_obj' | 'http200_str'>,
+        string[]
+      > = {
+        paren_bare_keep: ['See https://site.test/wiki/Foo_(Bar)', 'Clean C'],
+        paren_bare_mod_inside: ['See https://site.test/wiki/Foo_(Baz)', 'Clean C'],
+        paren_bare_truncate: ['See https://site.test/wiki/Foo_', 'Clean C'],
+        paren_bare_mod_prefix: ['See https://site.test/wiki/Foo2_(Baz)', 'Clean C'],
+        paren_md_keep: ['[源](/wiki/Foo_(Bar)/v1)', 'Clean C'],
+        paren_md_mod_after: ['[源](/wiki/Foo_(Bar)/v2)', 'Clean C'],
+        paren_md_mod_prefix: ['[源](/wiki/Foo2_(Bar)/v2)', 'Clean C'],
+      };
+      const payload = JSON.stringify(contentMap[currentCase]);
+      if (useSse) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const chunk1 = JSON.stringify({
+          choices: [{ index: 0, delta: { role: 'assistant', content: payload.slice(0, 12) } }],
+        });
+        const chunk2 = JSON.stringify({
+          choices: [{ index: 0, delta: { content: payload.slice(12) }, finish_reason: 'stop' }],
+        });
+        res.end(`data: ${chunk1}\n\ndata: ${chunk2}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [
+            { index: 0, message: { role: 'assistant', content: payload }, finish_reason: 'stop' },
+          ],
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  const bareSnippetFetch: typeof fetch = async () =>
+    jsonResponse({
+      results: [
+        {
+          url: 'https://example.com/a',
+          title: 'Title A',
+          highlights: ['See https://site.test/wiki/Foo_(Bar) for detailed reference notes'],
+        },
+        { url: 'https://example.com/c', title: 'Title C', highlights: ['Raw noisy snippet C'] },
+      ],
+    });
+
+  const mdSnippetFetch: typeof fetch = async () =>
+    jsonResponse({
+      results: [
+        {
+          url: 'https://example.com/a',
+          title: 'Title A',
+          highlights: ['[源](/wiki/Foo_(Bar)/v1) 附带较长背景说明文字'],
+        },
+        { url: 'https://example.com/c', title: 'Title C', highlights: ['Raw noisy snippet C'] },
+      ],
+    });
+
+  try {
+    // F2: HTTP 400 and HTTP 200 business error, both direct object and JSON.stringify embedded string
+    const errCfg = allKeysConfig({
+      PLATYPUS_BRAVE_API_KEY: configuredControl,
+      PLATYPUS_AI_FORMAT: 'openai',
+      PLATYPUS_AI_API_KEY: 'ai-key-r4-placeholder',
+      PLATYPUS_AI_MODEL: 'mock-cleaner',
+      PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      PLATYPUS_AI_TIMEOUT: '10',
+    });
+    const reqErr = makeRequest(['--provider', 'exa', '--search', 'f2-r4'], errCfg, {
+      aiEnabled: true,
+    });
+    for (const [errCase, expectedReason] of [
+      ['http400_obj', 'ai_upstream_http_error'],
+      ['http400_str', 'ai_upstream_http_error'],
+      ['http200_obj', 'ai_upstream_error'],
+      ['http200_str', 'ai_upstream_error'],
+    ] as const) {
+      indepApiKey = `indep-api-${errCase}-rand77`;
+      indepToken = `indep-tok-${errCase}-rand88`;
+      currentCase = errCase;
+      useSse = false;
+      const resErr = await searchService.search(reqErr, errCfg, bareSnippetFetch);
+      assert.equal(resErr.ok, true);
+      assert.equal(resErr.ai.status, 'failed');
+      assert.equal(resErr.ai.reason, expectedReason);
+      assert.ok(resErr.ai_error_log);
+      const logLine = await readFile(resErr.ai_error_log, 'utf8');
+      assert.equal(logLine.includes(indepApiKey), false);
+      assert.equal(logLine.includes(indepToken), false);
+      assert.equal(logLine.includes(configuredControl), false);
+      assert.equal(logLine.includes('invalid_request_error'), true);
+      assert.equal(logLine.includes('bad_upstream_payload'), true);
+      assert.equal(logLine.includes('upstream_diag_ok'), true);
+      await rm(resErr.ai_error_log, { force: true });
+    }
+
+    // F3: Balanced-paren bare URLs and inline Markdown links across both JSON and SSE
+    for (const streamFlag of ['false', 'true'] as const) {
+      useSse = streamFlag === 'true';
+      const aiCfg = allKeysConfig({
+        PLATYPUS_AI_FORMAT: 'openai',
+        PLATYPUS_AI_API_KEY: 'ai-key-r4-placeholder',
+        PLATYPUS_AI_MODEL: 'mock-cleaner',
+        PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+        PLATYPUS_AI_STREAMBLE: streamFlag,
+        PLATYPUS_AI_TIMEOUT: '10',
+      });
+      const reqLinks = makeRequest(['--provider', 'exa', '--search', 'f3-r4'], aiCfg, {
+        aiEnabled: true,
+      });
+
+      // Bare URL controls and tampered cases
+      currentCase = 'paren_bare_keep';
+      const resBareOk = await searchService.search(reqLinks, aiCfg, bareSnippetFetch);
+      assert.equal(resBareOk.ai.status, 'ok');
+      assert.equal(resBareOk.ai_error_log, null);
+      assert.equal(resBareOk.results[0]?.cleaned_snippet, 'See https://site.test/wiki/Foo_(Bar)');
+
+      for (const badBare of [
+        'paren_bare_mod_inside',
+        'paren_bare_truncate',
+        'paren_bare_mod_prefix',
+      ] as const) {
+        currentCase = badBare;
+        const resBad = await searchService.search(reqLinks, aiCfg, bareSnippetFetch);
+        assert.equal(resBad.ok, true);
+        assert.equal(resBad.ai.status, 'failed');
+        assert.equal(resBad.ai.reason, 'ai_invalid_output');
+        assert.equal(resBad.results[0]?.cleaned_snippet, undefined);
+        assert.ok(resBad.ai_error_log);
+        await rm(resBad.ai_error_log, { force: true });
+      }
+
+      // Markdown inline link with balanced parens controls and tampered cases
+      currentCase = 'paren_md_keep';
+      const resMdOk = await searchService.search(reqLinks, aiCfg, mdSnippetFetch);
+      assert.equal(resMdOk.ai.status, 'ok');
+      assert.equal(resMdOk.ai_error_log, null);
+      assert.equal(resMdOk.results[0]?.cleaned_snippet, '[源](/wiki/Foo_(Bar)/v1)');
+
+      for (const badMd of ['paren_md_mod_after', 'paren_md_mod_prefix'] as const) {
+        currentCase = badMd;
+        const resBad = await searchService.search(reqLinks, aiCfg, mdSnippetFetch);
+        assert.equal(resBad.ok, true);
+        assert.equal(resBad.ai.status, 'failed');
+        assert.equal(resBad.ai.reason, 'ai_invalid_output');
+        assert.equal(resBad.results[0]?.cleaned_snippet, undefined);
+        assert.ok(resBad.ai_error_log);
+        await rm(resBad.ai_error_log, { force: true });
+      }
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Refactor5: F3 property tests for Markdown/URL link parser (report4 counterexamples + generated variants)', async () => {
+  // 1. Report4 exact counterexamples: apostrophe bare/angle autolinks & multiline inline Markdown links
+  const report4Pairs: readonly {
+    label: string;
+    original: string;
+    valid: readonly string[];
+    tampered: readonly string[];
+  }[] = [
+    {
+      label: 'bare apostrophe URL',
+      original: "See https://site.test/wiki/O'Brien for background notes.",
+      valid: [
+        "https://site.test/wiki/O'Brien",
+        "See (https://site.test/wiki/O'Brien).",
+        "见https://site.test/wiki/O'Brien，详情",
+        "See <https://site.test/wiki/O'Brien>",
+        'No links left after summary',
+      ],
+      tampered: [
+        "See https://site.test/wiki/O'Neil",
+        'See https://site.test/wiki/O',
+        "See https://site.test/wiki/O'Brien's",
+        "见https://site.test/wiki/O'Neil，详情",
+      ],
+    },
+    {
+      label: 'angle autolink apostrophe URL',
+      original: "Ref <https://site.test/wiki/O'Brien> with extra context.",
+      valid: ["<https://site.test/wiki/O'Brien>", "https://site.test/wiki/O'Brien"],
+      tampered: [
+        "<https://site.test/wiki/O'Neil>",
+        '<https://site.test/wiki/O>',
+        "<https://site.test/wiki/X'Brien>",
+      ],
+    },
+    {
+      label: 'multiline inline Markdown link',
+      original: '[源](/wiki/Foo_(Bar)/v1) 附带较长背景说明文字',
+      valid: [
+        '[源](/wiki/Foo_(Bar)/v1)',
+        '[源](\n/wiki/Foo_(Bar)/v1)',
+        '[源](/wiki/Foo_(Bar)/v1\n"标题")',
+        '[来\n源](/wiki/Foo_(Bar)/v1)',
+        "[源](\r\n  /wiki/Foo_(Bar)/v1\r\n  '标题')",
+        '[源](</wiki/Foo_(Bar)/v1>\n(说明))',
+        '[源](/wiki/Foo_\\(Bar\\)/v1)',
+      ],
+      tampered: [
+        '[源](\n/wiki/Foo_(Bar)/v2)',
+        '[源](/wiki/Foo_(Bar)/v2\n"标题")',
+        '[来\n源](/wiki/Foo_(Bar)/v2)',
+        "[源](\r\n  /wiki/Foo_(Bar)/v2\r\n  '标题')",
+        '[源](</wiki/Foo_(Bar)/v2>\n(说明))',
+        '[源](/wiki/Foo_\\(Bar\\)/v2)',
+        '![图](/wiki/Foo_(Bar)/v2)',
+        '[a][r]\n\n[r]:\n  /wiki/Foo_(Bar)/v2',
+        '<a href="/wiki/Foo_(Bar)/v2">源</a>',
+      ],
+    },
   ];
 
-  // 1. 401 with invalid request ID (contains spaces) & unreadable secret body
-  for (const { name, provider } of nativeProviders) {
-    let bodyRead = false;
-    let bodyCancelled = false;
-    let redirectMode: RequestRedirect | undefined;
-    t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
-      redirectMode = init?.redirect;
-      const stream = new ReadableStream(
-        {
-          pull(controller) {
-            bodyRead = true;
-            controller.enqueue(new TextEncoder().encode('{"error":"SECRET_NATIVE_401"}'));
-            controller.close();
-          },
-          cancel() {
-            bodyCancelled = true;
-          },
-        },
-        { highWaterMark: 0 },
+  for (const pair of report4Pairs) {
+    for (const okText of pair.valid) {
+      assert.equal(
+        findNewlyAddedLink(pair.original, okText),
+        undefined,
+        `${pair.label} valid should pass: ${JSON.stringify(okText)}`,
       );
-      return new Response(stream, {
-        status: 401,
-        headers: { 'X-Request-Id': 'bad id with spaces' },
-      });
-    });
-    await assert.rejects(
-      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.equal(err.message, `${name} HTTP 401`);
-        assert.equal(err.message.includes('bad id'), false);
-        assert.equal(err.message.includes('SECRET_NATIVE_401'), false);
-        return true;
-      },
-    );
-    assert.equal(redirectMode, 'manual');
-    assert.equal(bodyRead, false);
-    assert.equal(bodyCancelled, true);
-  }
-
-  // 2. 401 with valid request ID preserves validated request_id
-  for (const { name, provider } of nativeProviders) {
-    t.mock.method(globalThis, 'fetch', async () => {
-      return new Response('{"error":"SECRET"}', {
-        status: 401,
-        headers: { 'X-Request-ID': 'req-ok.401' },
-      });
-    });
-    await assert.rejects(
-      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.equal(err.message, `${name} HTTP 401; request_id=req-ok.401`);
-        return true;
-      },
-    );
-  }
-
-  // 3. Non-200 2xx (e.g. 201) cancels body without reading and rejects
-  for (const { name, provider } of nativeProviders) {
-    let bodyRead = false;
-    t.mock.method(globalThis, 'fetch', async () => {
-      const stream = new ReadableStream(
-        {
-          pull(controller) {
-            bodyRead = true;
-            controller.enqueue(new TextEncoder().encode('{"results":[]}'));
-            controller.close();
-          },
-        },
-        { highWaterMark: 0 },
+    }
+    for (const badText of pair.tampered) {
+      assert.ok(
+        findNewlyAddedLink(pair.original, badText),
+        `${pair.label} tampered must be rejected: ${JSON.stringify(badText)}`,
       );
-      return new Response(stream, { status: 201 });
-    });
-    await assert.rejects(
-      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.equal(err.message, `${name} HTTP 201`);
-        return true;
-      },
-    );
-    assert.equal(bodyRead, false);
+    }
   }
 
-  // 4. 302 redirect is not followed and cancels body without reading
-  for (const { name, provider } of nativeProviders) {
-    let bodyRead = false;
-    t.mock.method(globalThis, 'fetch', async () => {
-      const stream = new ReadableStream(
-        {
-          pull(controller) {
-            bodyRead = true;
-            controller.enqueue(new TextEncoder().encode('redirect body'));
-            controller.close();
-          },
-        },
-        { highWaterMark: 0 },
+  // 2. Property matrix: arbitrary URL shapes x Markdown/HTML/autolink wrappers x preserve vs tamper
+  const baseTargets: readonly { orig: string; mutated: readonly string[] }[] = [
+    {
+      orig: "https://site.test/wiki/O'Brien",
+      mutated: ["https://site.test/wiki/O'Neil", 'https://site.test/wiki/O'],
+    },
+    {
+      orig: 'https://site.test/wiki/Foo_(Bar)/v1',
+      mutated: [
+        'https://site.test/wiki/Foo_(Baz)/v1',
+        'https://site.test/wiki/Foo_(Bar)/v2',
+        'https://site.test/wiki/Foo_',
+      ],
+    },
+    {
+      orig: 'https://site.test/a?x=1&reg=us&y=2#s1',
+      mutated: ['https://site.test/a?x=1&reg=uk&y=2#s1', 'https://site.test/a?x=1&reg=us&y=3#s1'],
+    },
+    {
+      orig: 'http://[::1]:8080/api/v1',
+      mutated: ['http://[::1]:8080/api/v2', 'http://[::2]:8080/api/v1'],
+    },
+    {
+      orig: '/wiki/Foo_(Bar)/v1',
+      mutated: ['/wiki/Foo_(Bar)/v2', '/wiki/Foo_(Baz)/v1', '/wiki/Foo_'],
+    },
+  ];
+
+  const wrappers: readonly {
+    name: string;
+    absoluteOnly?: boolean;
+    wrap: (url: string) => string;
+  }[] = [
+    { name: 'bare', absoluteOnly: true, wrap: (u) => `See ${u} end` },
+    { name: 'bare-paren', absoluteOnly: true, wrap: (u) => `See (${u}).` },
+    { name: 'bare-cjk', absoluteOnly: true, wrap: (u) => `详见${u}，说明` },
+    { name: 'bare-cjk-quote', absoluteOnly: true, wrap: (u) => `“${u}”` },
+    { name: 'angle-autolink', absoluteOnly: true, wrap: (u) => `Ref <${u}> ok` },
+    { name: 'inline', wrap: (u) => `[label](${u})` },
+    { name: 'inline-nl-dest', wrap: (u) => `[label](\n  ${u}\n)` },
+    { name: 'inline-nl-title', wrap: (u) => `[label](${u}\n"title")` },
+    { name: 'inline-nl-label', wrap: (u) => `[la\nbel](${u})` },
+    { name: 'inline-angle-dest', wrap: (u) => `[label](<${u}> 't')` },
+    { name: 'image', wrap: (u) => `![alt](${u})` },
+    { name: 'ref-link', wrap: (u) => `[label][r1]\n\n[r1]:\n  ${u}\n  "t"` },
+    { name: 'unused-ref-def', wrap: (u) => `text\n\n[r1]: ${u}` },
+    { name: 'blockquote-inline', wrap: (u) => `> [la\n> bel](${u})` },
+    { name: 'list-inline', wrap: (u) => `- [label](${u})` },
+    { name: 'table-inline', wrap: (u) => `| h |\n| --- |\n| [label](${u}) |` },
+    { name: 'html-a', wrap: (u) => `<a href="${u}">link</a>` },
+    { name: 'html-img-srcset', wrap: (u) => `<img srcset="${u} 2x">` },
+    { name: 'html-div-bare', absoluteOnly: true, wrap: (u) => `<div>See ${u}</div>` },
+    { name: 'codespan-bare', absoluteOnly: true, wrap: (u) => `code \`${u}\` end` },
+  ];
+
+  let checkedPairs = 0;
+  for (const target of baseTargets) {
+    const isAbsolute = /^[a-z][a-z0-9+.-]*:/iu.test(target.orig);
+    const applicableWrappers = wrappers.filter((w) => !w.absoluteOnly || isAbsolute);
+    for (const origWrap of applicableWrappers) {
+      const origText = origWrap.wrap(target.orig);
+      assert.ok(
+        extractLinks(origText).includes(normalizeLinkTarget(target.orig)),
+        `extractLinks must find ${target.orig} in ${origWrap.name}: ${JSON.stringify(origText)}`,
       );
-      return new Response(stream, {
-        status: 302,
-        headers: { Location: 'https://evil.example/steal' },
-      });
+      for (const cleanWrap of applicableWrappers) {
+        // Property A: preserving exact target across any valid Markdown/HTML wrapper must pass
+        const preserved = cleanWrap.wrap(target.orig);
+        assert.equal(
+          findNewlyAddedLink(origText, preserved),
+          undefined,
+          `preserve ${origWrap.name} -> ${cleanWrap.name} (${target.orig}) should pass`,
+        );
+        checkedPairs++;
+
+        // Property B: mutating or truncating target under any wrapper must be rejected
+        for (const mutated of target.mutated) {
+          const tampered = cleanWrap.wrap(mutated);
+          assert.ok(
+            findNewlyAddedLink(origText, tampered),
+            `tamper ${origWrap.name} -> ${cleanWrap.name} (${target.orig} -> ${mutated}) must fail`,
+          );
+          checkedPairs++;
+        }
+      }
+    }
+  }
+  assert.ok(checkedPairs >= 1000, `expected broad property matrix, got ${checkedPairs}`);
+
+  // 3. Edge cases: strict HTML entity decoding (don't corrupt &reg= in query) & CJK tail recursion
+  assert.equal(
+    normalizeLinkTarget('https://site.test/?a=1&reg=us&amp;y=2'),
+    'https://site.test/?a=1&reg=us&y=2',
+  );
+  assert.ok(
+    findNewlyAddedLink(
+      "https://site.test/wiki/O'Brien，说明",
+      "https://site.test/wiki/O'Brien，以及[新](/evil/v2)",
+    ),
+  );
+  assert.ok(findNewlyAddedLink('看www.site.test/wiki/v1，详情', '看www.site.test/wiki/v2，详情'));
+  assert.equal(
+    findNewlyAddedLink('看www.site.test/wiki/v1，详情', 'www.site.test/wiki/v1'),
+    undefined,
+  );
+
+  // 4. End-to-end JSON & SSE loopback check for all 14 report4 tampered cases + valid controls
+  let responsePayload: string[] = [];
+  let useSse = false;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const payload = JSON.stringify(responsePayload);
+      if (useSse) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const mid = Math.max(1, Math.floor(payload.length / 2));
+        const c1 = JSON.stringify({
+          choices: [{ index: 0, delta: { role: 'assistant', content: payload.slice(0, mid) } }],
+        });
+        const c2 = JSON.stringify({
+          choices: [{ index: 0, delta: { content: payload.slice(mid) }, finish_reason: 'stop' }],
+        });
+        res.end(`data: ${c1}\n\ndata: ${c2}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [
+            { index: 0, message: { role: 'assistant', content: payload }, finish_reason: 'stop' },
+          ],
+        }),
+      );
     });
-    await assert.rejects(
-      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.equal(err.message, `${name} HTTP 302 (redirect not followed)`);
-        assert.equal(err.message.includes('evil.example'), false);
-        return true;
-      },
-    );
-    assert.equal(bodyRead, false);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const makeFetch =
+    (snippet: string): typeof fetch =>
+    async () =>
+      jsonResponse({
+        results: [
+          { url: 'https://example.com/a', title: 'Title A', highlights: [snippet] },
+          { url: 'https://example.com/c', title: 'Title C', highlights: ['Raw noisy snippet C'] },
+        ],
+      });
+
+  const e2eScenarios: readonly {
+    original: string;
+    valid: readonly string[];
+    tampered: readonly string[];
+  }[] = [
+    {
+      original: "https://site.test/wiki/O'Brien 附带较长背景说明文字用于确保输出更短",
+      valid: ["https://site.test/wiki/O'Brien"],
+      tampered: ["https://site.test/wiki/O'Neil", 'https://site.test/wiki/O'],
+    },
+    {
+      original: "<https://site.test/wiki/O'Brien> 附带较长背景说明文字用于确保输出更短",
+      valid: ["<https://site.test/wiki/O'Brien>"],
+      tampered: ["<https://site.test/wiki/O'Neil>", '<https://site.test/wiki/O>'],
+    },
+    {
+      original: '[源](/wiki/Foo_(Bar)/v1) 附带较长背景说明文字用于确保输出更短',
+      valid: [
+        '[源](\n/wiki/Foo_(Bar)/v1)',
+        '[源](/wiki/Foo_(Bar)/v1\n"标题")',
+        '[来\n源](/wiki/Foo_(Bar)/v1)',
+      ],
+      tampered: [
+        '[源](\n/wiki/Foo_(Bar)/v2)',
+        '[源](/wiki/Foo_(Bar)/v2\n"标题")',
+        '[来\n源](/wiki/Foo_(Bar)/v2)',
+      ],
+    },
+  ];
+
+  try {
+    for (const streamFlag of ['false', 'true'] as const) {
+      useSse = streamFlag === 'true';
+      const aiCfg = allKeysConfig({
+        PLATYPUS_AI_FORMAT: 'openai',
+        PLATYPUS_AI_API_KEY: 'ai-key-r5-placeholder',
+        PLATYPUS_AI_MODEL: 'mock-cleaner',
+        PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+        PLATYPUS_AI_STREAMBLE: streamFlag,
+        PLATYPUS_AI_TIMEOUT: '10',
+      });
+      const req = makeRequest(['--provider', 'exa', '--search', 'f3-r5'], aiCfg, {
+        aiEnabled: true,
+      });
+
+      for (const sc of e2eScenarios) {
+        const fetchImpl = makeFetch(sc.original);
+        for (const validOut of sc.valid) {
+          responsePayload = [validOut, 'Clean C'];
+          const resOk = await searchService.search(req, aiCfg, fetchImpl);
+          assert.equal(resOk.ai.status, 'ok');
+          assert.equal(resOk.ai_error_log, null);
+          assert.equal(resOk.results[0]?.cleaned_snippet, validOut);
+        }
+        for (const badOut of sc.tampered) {
+          responsePayload = [badOut, 'Clean C'];
+          const resBad = await searchService.search(req, aiCfg, fetchImpl);
+          assert.equal(resBad.ok, true);
+          assert.equal(resBad.ai.status, 'failed');
+          assert.equal(resBad.ai.reason, 'ai_invalid_output');
+          assert.equal(resBad.results[0]?.cleaned_snippet, undefined);
+          assert.equal(resBad.results[1]?.cleaned_snippet, undefined);
+          assert.ok(resBad.ai_error_log);
+          await rm(resBad.ai_error_log, { force: true });
+        }
+      }
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Refactor6: F3 context-aware link resolution, srcset, equivalent URLs, and F2 log label boundary', async () => {
+  // 1. Report5 exact counterexamples (7 tampered pairs + 1 equivalent pair + negative control)
+  const report5Pairs: readonly {
+    label: string;
+    original: string;
+    valid: readonly string[];
+    tampered: readonly string[];
+  }[] = [
+    {
+      label: 'explicit http://www vs relative www.',
+      original: '[源](http://www.site.test/v1) 附带较长背景说明文字用于确保输出更短',
+      valid: [
+        '[源](http://www.site.test/v1)',
+        '<a href="http://www.site.test/v1">源</a>',
+        'www.site.test/v1',
+        '纯文本摘要无链接',
+      ],
+      tampered: [
+        '[源](www.site.test/v1)',
+        '<a href="www.site.test/v1">源</a>',
+        '![图](www.site.test/v1)',
+        '[源][r]\n\n[r]: www.site.test/v1',
+        '<img srcset="www.site.test/v1 1x">',
+      ],
+    },
+    {
+      label: 'explicit relative www. vs http://www.',
+      original: '[源](www.site.test/v1) 附带较长背景说明文字用于确保输出更短',
+      valid: [
+        '[源](www.site.test/v1)',
+        '[源](./www.site.test/v1)',
+        '<a href="www.site.test/v1">源</a>',
+        '纯文本摘要无链接',
+      ],
+      tampered: [
+        '[源](http://www.site.test/v1)',
+        '<a href="http://www.site.test/v1">源</a>',
+        'www.site.test/v1',
+        '[源](/www.site.test/v1)',
+      ],
+    },
+    {
+      label: 'non-empty link vs empty link target',
+      original: '[源](/article) 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](/article)', '<a href="/article">源</a>', '直接删掉链接的纯文本摘要'],
+      tampered: [
+        '[源]()',
+        '[源](<>)',
+        '[源](   )',
+        '<a href="">源</a>',
+        '<a href>源</a>',
+        '<a href="   ">源</a>',
+        '![图]()',
+        '<img src="">',
+        '[源][r]\n\n[r]: <>',
+        '[源](#)',
+        '[源](?a=1)',
+      ],
+    },
+    {
+      label: 'angle autolink literal HTML entities',
+      original: '<https://site.test/?a=1&b=2> 附带较长背景说明文字用于确保输出更短',
+      valid: [
+        '<https://site.test/?a=1&b=2>',
+        '[源](https://site.test/?a=1&b=2)',
+        '[源](https://site.test/?a=1&amp;b=2)',
+        '[源](https://site.test/?a=1&#38;b=2)',
+        '<a href="https://site.test/?a=1&amp;b=2">源</a>',
+      ],
+      tampered: [
+        '<https://site.test/?a=1&amp;b=2>',
+        '<https://site.test/?a=1&#38;b=2>',
+        'https://site.test/?a=1&amp;b=2',
+        '<a href="https://site.test/?a=1&amp;amp;b=2">源</a>',
+        '[源](https://site.test/?a=1&amp;amp;b=2)',
+      ],
+    },
+    {
+      label: 'HTML srcset URL containing internal comma',
+      original: '<img srcset="/pic,a.png 1x"> 附带较长背景说明文字用于确保输出更短',
+      valid: [
+        '<img srcset="/pic,a.png 1x">',
+        '<img srcset="/pic,a.png 2x">',
+        '<img srcset="/pic&#44;a.png 1x">',
+        '[源](/pic,a.png)',
+        '删掉图片的纯文本摘要',
+      ],
+      tampered: [
+        '<img srcset="/pic 1x">',
+        '<img srcset="/pic,b.png 1x">',
+        '<img srcset="/pic,a.png 1x, /evil.png 2x">',
+        '<img srcset="a.png 1x">',
+      ],
+    },
+    {
+      label: 'equivalent percent-encoded relative path',
+      original: '[源](</path a>) 附带较长背景说明文字用于确保输出更短',
+      valid: [
+        '[源](</path a>)',
+        '[源](/path%20a)',
+        '<a href="/path a">源</a>',
+        '<a href="/path%20a">源</a>',
+        '[源](/dir/../path%20a)',
+      ],
+      tampered: ['[源](/path%20b)', '[源](</path b>)', '[源](/path)', '[源]()'],
+    },
+  ];
+
+  for (const pair of report5Pairs) {
+    for (const okText of pair.valid) {
+      assert.equal(
+        findNewlyAddedLink(pair.original, okText),
+        undefined,
+        `${pair.label} valid should pass: ${JSON.stringify(okText)}`,
+      );
+    }
+    for (const badText of pair.tampered) {
+      assert.ok(
+        findNewlyAddedLink(pair.original, badText),
+        `${pair.label} tampered must be rejected: ${JSON.stringify(badText)}`,
+      );
+    }
   }
 
-  // 5. HTTP 200 business error does not leak upstream body
-  for (const { name, provider } of nativeProviders) {
-    t.mock.method(globalThis, 'fetch', async () => {
-      const payload =
-        name === 'Parallel'
-          ? { type: 'error', error: { message: 'NATIVE_200_MARKER' } }
-          : { error: { message: 'NATIVE_200_MARKER' } };
-      return Response.json(payload, {
-        status: 200,
-        headers: { 'X-Request-Id': 'req-biz-200' },
-      });
+  // 2. WHATWG srcset parser & context-aware property matrix
+  assert.deepEqual(parseSrcsetUrls('/pic,a.png 1x'), ['/pic,a.png']);
+  assert.deepEqual(parseSrcsetUrls('/pic,a.png 1x, /pic,b.png 2x'), ['/pic,a.png', '/pic,b.png']);
+  assert.deepEqual(parseSrcsetUrls('/pic,a.png, /pic,b.png'), ['/pic,a.png', '/pic,b.png']);
+  assert.deepEqual(parseSrcsetUrls('/a.png,/b.png'), ['/a.png,/b.png']);
+  assert.deepEqual(
+    parseSrcsetUrls('https://cdn.test/w_400,h_300/a.png 1x, https://cdn.test/w_800,h_600/b.png 2x'),
+    ['https://cdn.test/w_400,h_300/a.png', 'https://cdn.test/w_800,h_600/b.png'],
+  );
+  assert.deepEqual(parseSrcsetUrls('   , , '), []);
+
+  // Equivalence classes: every rendering inside a class resolves identically in browsers,
+  // while crossing between distinct classes MUST be rejected.
+  const equivalenceClasses: readonly { name: string; forms: readonly string[] }[] = [
+    {
+      name: 'http-www',
+      forms: [
+        '[源](http://www.site.test/v1)',
+        '<a href="http://www.site.test/v1">源</a>',
+        '<http://www.site.test/v1>',
+        'http://www.site.test/v1',
+        'www.site.test/v1',
+        '<img srcset="http://www.site.test/v1 1x">',
+      ],
+    },
+    {
+      name: 'https-www',
+      forms: [
+        '[源](https://www.site.test/v1)',
+        '[源](https://WWW.SITE.TEST:443/v1)',
+        '<a href="https://www.site.test/v1">源</a>',
+        'https://www.site.test/v1',
+        '`https://www.site.test/v1`',
+      ],
+    },
+    {
+      name: 'scheme-relative-www',
+      forms: ['[源](//www.site.test/v1)', '<a href="//www.site.test/v1">源</a>'],
+    },
+    {
+      name: 'relative-www',
+      forms: [
+        '[源](www.site.test/v1)',
+        '[源](./www.site.test/v1)',
+        '<a href="www.site.test/v1">源</a>',
+        '![图](www.site.test/v1)',
+        '[a][r]\n\n[r]: www.site.test/v1',
+        '<img srcset="www.site.test/v1 1x">',
+      ],
+    },
+    {
+      name: 'root-relative-www',
+      forms: ['[源](/www.site.test/v1)', '<a href="/www.site.test/v1">源</a>'],
+    },
+    {
+      name: 'empty-target',
+      forms: [
+        '[源]()',
+        '[源](<>)',
+        '![图]()',
+        '[a][r]\n\n[r]: <>',
+        '<a href="">源</a>',
+        '<a href>源</a>',
+        '<img src="">',
+      ],
+    },
+    {
+      name: 'empty-hash',
+      forms: ['[源](#)', '<a href="#">源</a>'],
+    },
+    {
+      name: 'query-amp-decoded',
+      forms: [
+        '<https://site.test/?a=1&b=2>',
+        'https://site.test/?a=1&b=2',
+        '[源](https://site.test/?a=1&b=2)',
+        '[源](https://site.test/?a=1&amp;b=2)',
+        '<a href="https://site.test/?a=1&amp;b=2">源</a>',
+      ],
+    },
+    {
+      name: 'query-amp-literal',
+      forms: [
+        '<https://site.test/?a=1&amp;b=2>',
+        'https://site.test/?a=1&amp;b=2',
+        '[源](https://site.test/?a=1&amp;amp;b=2)',
+        '<a href="https://site.test/?a=1&amp;amp;b=2">源</a>',
+      ],
+    },
+    {
+      name: 'srcset-comma-path',
+      forms: [
+        '<img srcset="/pic,a.png 1x">',
+        '<img srcset="/pic&#44;a.png 2x">',
+        '[源](/pic,a.png)',
+        '<a href="/pic,a.png">源</a>',
+      ],
+    },
+    {
+      name: 'srcset-truncated-path',
+      forms: ['<img srcset="/pic 1x">', '[源](/pic)', '<a href="/pic">源</a>'],
+    },
+    {
+      name: 'space-encoded-path',
+      forms: [
+        '[源](</path a>)',
+        '[源](/path%20a)',
+        '<a href="/path a">源</a>',
+        '<a href="/path%20a">源</a>',
+        '<img srcset="/path%20a 1x">',
+      ],
+    },
+    {
+      name: 'unicode-encoded-path',
+      forms: ['[源](/中文)', '[源](/%E4%B8%AD%E6%96%87)', '<a href="/中文">源</a>'],
+    },
+    {
+      name: 'parent-dot-1',
+      forms: ['[源](../a)', '<a href="../a">源</a>'],
+    },
+    {
+      name: 'parent-dot-2',
+      forms: ['[源](../../a)', '<a href="../../a">源</a>'],
+    },
+  ];
+
+  let matrixChecks = 0;
+  for (let i = 0; i < equivalenceClasses.length; i++) {
+    const clsA = equivalenceClasses[i] as (typeof equivalenceClasses)[number];
+    for (let j = 0; j < equivalenceClasses.length; j++) {
+      const clsB = equivalenceClasses[j] as (typeof equivalenceClasses)[number];
+      for (const formA of clsA.forms) {
+        for (const formB of clsB.forms) {
+          const added = findNewlyAddedLink(formA, formB);
+          if (i === j) {
+            assert.equal(
+              added,
+              undefined,
+              `same-class ${clsA.name}: ${JSON.stringify(formA)} -> ${JSON.stringify(formB)} must pass`,
+            );
+          } else {
+            assert.ok(
+              added,
+              `cross-class ${clsA.name} -> ${clsB.name}: ${JSON.stringify(formA)} -> ${JSON.stringify(formB)} must fail`,
+            );
+          }
+          matrixChecks++;
+        }
+      }
+    }
+  }
+  assert.ok(matrixChecks >= 2500, `expected broad equivalence matrix, got ${matrixChecks}`);
+
+  // HTML tokenizer & Markdown/HTML divergence edge cases
+  assert.equal(
+    findNewlyAddedLink('[源](/article)', '<div data-href="/not-a-link">纯文本</div>'),
+    undefined,
+  );
+  assert.equal(
+    findNewlyAddedLink('[源](/article)', '<!-- <a href="/commented">x</a> --> 纯文本'),
+    undefined,
+  );
+  assert.ok(findNewlyAddedLink('[源](/article)', '<a title="1 > 0" href="/evil">源</a>'));
+  assert.ok(findNewlyAddedLink('[源](/article)', '<a\nhref="/evil">源</a>'));
+  assert.ok(
+    findNewlyAddedLink(
+      '[源](https://site.test/?a=1&reg&b=2)',
+      '<a href="https://site.test/?a=1&reg&b=2">源</a>',
+    ),
+  );
+  assert.ok(
+    findNewlyAddedLink('[源](https://site.test/a\\b)', '<a href="https://site.test/a\\b">源</a>'),
+  );
+  assert.equal(normalizeLinkTarget('www.site.test/v1', 'bare-autolink'), 'http://www.site.test/v1');
+  assert.notEqual(normalizeLinkTarget('www.site.test/v1', 'markdown'), 'http://www.site.test/v1');
+
+  // 3. End-to-end JSON & SSE loopback for all 7 Report5 tampered pairs, equivalent pair, and F2 short-secret label
+  let responsePayload: string[] | { error: { message: string; type: string; code: string } } = [];
+  let responseStatus = 200;
+  let useSse = false;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (responseStatus !== 200 || !Array.isArray(responsePayload)) {
+        res.writeHead(responseStatus, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(responsePayload));
+        return;
+      }
+      const payload = JSON.stringify(responsePayload);
+      if (useSse) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const mid = Math.max(1, Math.floor(payload.length / 2));
+        const c1 = JSON.stringify({
+          choices: [{ index: 0, delta: { role: 'assistant', content: payload.slice(0, mid) } }],
+        });
+        const c2 = JSON.stringify({
+          choices: [{ index: 0, delta: { content: payload.slice(mid) }, finish_reason: 'stop' }],
+        });
+        res.end(`data: ${c1}\n\ndata: ${c2}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [
+            { index: 0, message: { role: 'assistant', content: payload }, finish_reason: 'stop' },
+          ],
+        }),
+      );
     });
-    await assert.rejects(
-      () => provider.run(['--query', 'test'], configured, AbortSignal.timeout(1000)),
-      (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.equal(err.message, `${name} 上游业务错误 (HTTP 200); request_id=req-biz-200`);
-        assert.equal(err.message.includes('NATIVE_200_MARKER'), false);
-        return true;
-      },
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const makeFetch =
+    (snippet: string): typeof fetch =>
+    async () =>
+      jsonResponse({
+        results: [
+          { url: 'https://example.com/a', title: 'Title A', highlights: [snippet] },
+          { url: 'https://example.com/c', title: 'Title C', highlights: ['Raw noisy snippet C'] },
+        ],
+      });
+
+  const e2eScenarios: readonly {
+    original: string;
+    valid: readonly string[];
+    tampered: readonly string[];
+  }[] = [
+    {
+      original: '[源](http://www.site.test/v1) 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](http://www.site.test/v1)'],
+      tampered: ['[源](www.site.test/v1)', '<a href="www.site.test/v1">源</a>'],
+    },
+    {
+      original: '[源](www.site.test/v1) 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](www.site.test/v1)'],
+      tampered: ['[源](http://www.site.test/v1)'],
+    },
+    {
+      original: '[源](/article) 附带较长背景说明文字用于确保输出更短',
+      valid: ['不含链接的摘要'],
+      tampered: ['[源]()', '<a href="">源</a>'],
+    },
+    {
+      original: '<https://site.test/?a=1&b=2> 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](https://site.test/?a=1&amp;b=2)'],
+      tampered: ['<https://site.test/?a=1&amp;b=2>'],
+    },
+    {
+      original: '<img srcset="/pic,a.png 1x"> 附带较长背景说明文字用于确保输出更短',
+      valid: ['<img srcset="/pic,a.png 1x">'],
+      tampered: ['<img srcset="/pic 1x">'],
+    },
+    {
+      original: '[源](</path a>) 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](/path%20a)'],
+      tampered: ['[源](/path%20b)'],
+    },
+  ];
+
+  try {
+    for (const streamFlag of ['false', 'true'] as const) {
+      useSse = streamFlag === 'true';
+      responseStatus = 200;
+      const aiCfg = allKeysConfig({
+        PLATYPUS_AI_FORMAT: 'openai',
+        PLATYPUS_AI_API_KEY: 'ai-key-r6-placeholder',
+        PLATYPUS_AI_MODEL: 'mock-cleaner',
+        PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+        PLATYPUS_AI_STREAMBLE: streamFlag,
+        PLATYPUS_AI_TIMEOUT: '10',
+      });
+      const req = makeRequest(['--provider', 'exa', '--search', 'f3-r6'], aiCfg, {
+        aiEnabled: true,
+      });
+
+      for (const sc of e2eScenarios) {
+        const fetchImpl = makeFetch(sc.original);
+        for (const validOut of sc.valid) {
+          responsePayload = [validOut, 'Clean C'];
+          const resOk = await searchService.search(req, aiCfg, fetchImpl);
+          assert.equal(resOk.ai.status, 'ok');
+          assert.equal(resOk.ai_error_log, null);
+          assert.equal(resOk.results[0]?.cleaned_snippet, validOut);
+        }
+        for (const badOut of sc.tampered) {
+          responsePayload = [badOut, 'Clean C'];
+          const resBad = await searchService.search(req, aiCfg, fetchImpl);
+          assert.equal(resBad.ok, true);
+          assert.equal(resBad.ai.status, 'failed');
+          assert.equal(resBad.ai.reason, 'ai_invalid_output');
+          assert.equal(resBad.results[0]?.cleaned_snippet, undefined);
+          assert.equal(resBad.results[1]?.cleaned_snippet, undefined);
+          assert.ok(resBad.ai_error_log);
+          await rm(resBad.ai_error_log, { force: true });
+        }
+      }
+    }
+
+    // 4. F2 log label boundary: short unrelated provider secrets overlapping "ai-clean"
+    // must not corrupt the fixed "ai-clean(...)" prefix while still redacting dynamic model/message.
+    useSse = false;
+    responseStatus = 400;
+    responsePayload = {
+      error: { message: 'upstream failed for token=secret-val-991', type: 'invalid', code: '400' },
+    };
+    for (const shortSecret of ['ai', 'a', 'cl', '-'] as const) {
+      const cfg = allKeysConfig({
+        PLATYPUS_TAVILY_API_KEY: shortSecret,
+        PLATYPUS_AI_FORMAT: 'openai',
+        PLATYPUS_AI_API_KEY: 'ai-key-r6-placeholder',
+        PLATYPUS_AI_MODEL: 'qwen3_pro',
+        PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+        PLATYPUS_AI_TIMEOUT: '10',
+      });
+      const req = makeRequest(['--provider', 'exa', '--search', 'f2-label'], cfg, {
+        aiEnabled: true,
+      });
+      const res = await searchService.search(req, cfg, makeFetch('plain text snippet'));
+      assert.equal(res.ai.status, 'failed');
+      assert.equal(res.ai.reason, 'ai_upstream_http_error');
+      assert.ok(res.ai_error_log);
+      const line = await readFile(res.ai_error_log, 'utf8');
+      assert.match(line, /^\d{4}-\d{2}-\d{2}T.+ : ai-clean\(qwen3_pro\) : /u);
+      assert.equal(line.includes('secret-val-991'), false);
+      await rm(res.ai_error_log, { force: true });
+    }
+
+    // When the dynamic model name itself contains a secret, it is still redacted inside ai-clean(...)
+    const secretInModelCfg = allKeysConfig({
+      PLATYPUS_TAVILY_API_KEY: 'ai',
+      PLATYPUS_AI_FORMAT: 'openai',
+      PLATYPUS_AI_API_KEY: 'ai-key-r6-placeholder',
+      PLATYPUS_AI_MODEL: 'my-ai-model',
+      PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      PLATYPUS_AI_TIMEOUT: '10',
+    });
+    const reqModel = makeRequest(['--provider', 'exa', '--search', 'f2-model'], secretInModelCfg, {
+      aiEnabled: true,
+    });
+    const resModel = await searchService.search(
+      reqModel,
+      secretInModelCfg,
+      makeFetch('plain text snippet'),
     );
+    assert.ok(resModel.ai_error_log);
+    const modelLine = await readFile(resModel.ai_error_log, 'utf8');
+    assert.match(modelLine, /^\d{4}-\d{2}-\d{2}T.+ : ai-clean\(my-\[REDACTED\]-model\) : /u);
+    await rm(resModel.ai_error_log, { force: true });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+// Refactor7: 报告 2.1/2.2 反例 + 以 marked 真实渲染为判据的差分属性测试。
+// 差分判据：把原文与输出分别用 marked 渲染成 HTML，抽取 href/src/srcset 属性、
+// 按 HTML 属性规则解码实体，再以 http/https 双基址解析成浏览器实际 URL 集合；
+// 输出集合必须是原文集合的子集（无新增即视为合法清洗）。该判据与实现内部规范化完全独立。
+function oracleResolveKey(decoded: string): string {
+  const keys: string[] = [];
+  for (const base of ['https://origin.test/docs/page', 'http://origin.test/docs/page'] as const) {
+    const parsed = URL.parse(decoded, base);
+    if (!parsed) return `invalid:${decoded}`;
+    keys.push(parsed.href);
+  }
+  return keys.join('\u001f');
+}
+
+function oracleLinks(text: string): Set<string> {
+  const html = marked.parse(text, { gfm: true, breaks: false, async: false });
+  const found = new Set<string>();
+  const attrRe = /([a-zA-Z_:][\w.:-]*)\s*=\s*"([^"]*)"/gu;
+  let match: RegExpExecArray | null = attrRe.exec(html);
+  while (match) {
+    const name = (match[1] as string).toLowerCase();
+    const value = match[2] as string;
+    if (name === 'srcset') {
+      for (const candidate of value.split(',')) {
+        const url = candidate.trim().split(/\s+/u)[0];
+        if (url) found.add(oracleResolveKey(decodeHTMLAttribute(url)));
+      }
+    } else if (name === 'href' || name === 'src') {
+      found.add(oracleResolveKey(decodeHTMLAttribute(value)));
+    }
+    match = attrRe.exec(html);
+  }
+  return found;
+}
+
+function oraclePreserved(original: string, cleaned: string): boolean {
+  const cleanedLinks = oracleLinks(cleaned);
+  if (cleanedLinks.size === 0) return true;
+  const origLinks = oracleLinks(original);
+  for (const link of cleanedLinks) {
+    if (!origLinks.has(link)) return false;
+  }
+  return true;
+}
+
+test('Refactor7: F3 whitespace/entity/port/GFM path boundaries and differential oracle', () => {
+  // 1. 报告 2.1 四行：改址必须整批回退，等价写法必须准确回填（原文附较长说明确保输出更短）。
+  const report21 = [
+    {
+      label: 'angle dest trailing space',
+      original: '[源](</path >) 附带较长背景说明文字用于确保输出更短',
+      tampered: ['[源](/path)'],
+      equivalent: ['[源](/path%20)', '<a href="/path%20">源</a>', '<img srcset="/path%20 1x">'],
+    },
+    {
+      label: 'angle dest leading space',
+      original: '[源](< /path>) 附带较长背景说明文字用于确保输出更短',
+      tampered: ['[源](/path)'],
+      equivalent: ['[源](%20/path)'],
+    },
+    {
+      label: 'html attr nbsp',
+      original: '<a href="/doc&nbsp;">源</a> 附带较长背景说明文字用于确保输出更短',
+      tampered: ['<a href="/doc">源</a>'],
+      equivalent: ['<a href="/doc%C2%A0">源</a>'],
+    },
+    {
+      label: 'ideographic space before close',
+      original: '[源](/文档　) 附带较长背景说明文字用于确保输出更短',
+      tampered: ['[源](/文档)'],
+      equivalent: ['[源](/文档%E3%80%80)'],
+    },
+  ] as const;
+
+  for (const row of report21) {
+    for (const bad of row.tampered) {
+      assert.ok(
+        findNewlyAddedLink(row.original, bad),
+        `${row.label}: tampered must be rejected: ${JSON.stringify(bad)}`,
+      );
+      assert.equal(
+        oraclePreserved(row.original, bad),
+        false,
+        `${row.label}: oracle must agree tamper ${JSON.stringify(bad)}`,
+      );
+    }
+    for (const ok of row.equivalent) {
+      assert.equal(
+        findNewlyAddedLink(row.original, ok),
+        undefined,
+        `${row.label}: equivalent must pass: ${JSON.stringify(ok)}`,
+      );
+      assert.equal(
+        oraclePreserved(row.original, ok),
+        true,
+        `${row.label}: oracle must agree equivalent ${JSON.stringify(ok)}`,
+      );
+    }
+  }
+
+  // 2. 报告 2.2 方案相对端口：https 基址下 :443 等价，http 基址下不同，必须并列双基址区分。
+  const srOriginal = '[源](//site.test:443/x) 附带较长背景说明文字用于确保输出更短';
+  for (const bad of ['[源](//site.test/x)', '<a href="//site.test/x">源</a>']) {
+    assert.ok(findNewlyAddedLink(srOriginal, bad), `scheme-relative tamper must reject: ${bad}`);
+    assert.equal(
+      oraclePreserved(srOriginal, bad),
+      false,
+      `oracle agrees scheme-relative tamper: ${bad}`,
+    );
+  }
+  for (const ok of ['[源](//site.test:443/x)', '<a href="//site.test:443/x">源</a>']) {
+    assert.equal(
+      findNewlyAddedLink(srOriginal, ok),
+      undefined,
+      `scheme-relative same must pass: ${ok}`,
+    );
+  }
+  assert.notEqual(
+    normalizeLinkTarget('//site.test:443/x'),
+    normalizeLinkTarget('//site.test/x'),
+    'https-only base would collapse :443; dual base must keep them distinct',
+  );
+
+  // 3. 报告 2.2 GFM 裸链接全角括号：括号与其中字符是路径正文，不能被截断。
+  const gfmOriginal = 'https://site.test/wiki/标题（上） 附带较长背景说明文字用于确保输出更短';
+  assert.ok(
+    findNewlyAddedLink(gfmOriginal, 'https://site.test/wiki/标题（下）'),
+    'GFM fullwidth-paren path tamper must reject',
+  );
+  assert.equal(
+    findNewlyAddedLink(gfmOriginal, 'https://site.test/wiki/标题（上）'),
+    undefined,
+    'GFM fullwidth-paren path preserved must pass',
+  );
+
+  // 4. 差分属性矩阵：等价类内部任意写法互等，跨类必须拒绝；并与 marked 渲染判据逐一比对。
+  const forms = [
+    '[源](</path >)',
+    '[源](/path%20)',
+    '[源](/path)',
+    '[源]( /path)',
+    '[源](/path )',
+    '<a href="/path%20">源</a>',
+    '<a href="/path">源</a>',
+    '<img srcset="/path%20 1x">',
+    '<img srcset="/path 1x">',
+    '[源](< /path>)',
+    '[源](%20/path)',
+    '[源](/doc\u00a0)',
+    '[源](/doc%C2%A0)',
+    '<a href="/doc&nbsp;">源</a>',
+    '<a href="/doc">源</a>',
+    '[源](/文档\u3000)',
+    '[源](/文档%E3%80%80)',
+    '[源](/文档)',
+    '<a href="/文档">源</a>',
+    '[源](https://site.test/?a=1&b=2)',
+    '[源](https://site.test/?a=1&amp;b=2)',
+    '[源](https://site.test/?a=1&#38;b=2)',
+    '<https://site.test/?a=1&b=2>',
+    '<https://site.test/?a=1&amp;b=2>',
+    'https://site.test/?a=1&b=2',
+    '[源](//site.test:443/x)',
+    '[源](//site.test/x)',
+    '[源](//site.test:8443/x)',
+    'https://site.test/wiki/标题（上）',
+    'https://site.test/wiki/标题（下）',
+    '<https://site.test/wiki/标题（上）>',
+    '[源](/wiki/Foo_\\(Bar\\)/v1)',
+    '[源](/wiki/Foo_(Bar)/v1)',
+    '[源](/wiki/Foo_(Bar)/v2)',
+    '[源](www.site.test/v1)',
+    '[源](http://www.site.test/v1)',
+    'www.site.test/v1',
+    '[源](/path%2520)',
+    '[源](/path%2520a)',
+    '[源](#)',
+    '[源](?a=1)',
+    '[源](   )',
+    '[源](<>)',
+    '[源](/dir/../path%20a)',
+    '[源](/dir/../path)',
+    '[源](/a%2Fb)',
+    '[源](/a/b)',
+  ] as const;
+
+  let oracleChecked = 0;
+  for (const a of forms) {
+    for (const b of forms) {
+      const implPreserved = findNewlyAddedLink(a, b) === undefined;
+      const truthPreserved = oraclePreserved(a, b);
+      assert.equal(
+        implPreserved,
+        truthPreserved,
+        `oracle disagreement: ${JSON.stringify(a)} -> ${JSON.stringify(b)} (impl=${implPreserved}, oracle=${truthPreserved})`,
+      );
+      oracleChecked++;
+    }
+  }
+  assert.ok(oracleChecked >= 2000, `expected broad differential matrix, got ${oracleChecked}`);
+
+  // 5. 定向回归：严格实体解码不得破坏 &reg= 等合法查询参数，IPv6 主机与反斜杠保持可比较。
+  assert.equal(
+    normalizeLinkTarget('https://site.test/?a=1&reg=us&amp;y=2'),
+    'https://site.test/?a=1&reg=us&y=2',
+  );
+  assert.equal(
+    findNewlyAddedLink(
+      '[源](https://site.test/?a=1&reg=us&amp;y=2)',
+      '[源](https://site.test/?a=1&reg=us&y=2)',
+    ),
+    undefined,
+  );
+  assert.ok(
+    findNewlyAddedLink(
+      '[源](https://site.test/?a=1&reg&b=2)',
+      '<a href="https://site.test/?a=1&reg&b=2">源</a>',
+    ),
+    'markdown keeps &reg as literal, html attr decodes to ®, so cross-form must reject',
+  );
+  assert.equal(
+    findNewlyAddedLink('http://[::1]:8080/api/v1', '<a href="http://[::1]:8080/api/v1">源</a>'),
+    undefined,
+  );
+  assert.ok(findNewlyAddedLink('http://[::1]:8080/api/v1', 'http://[::1]:8080/api/v2'));
+  assert.ok(
+    findNewlyAddedLink('[源](https://site.test/a\\b)', '<a href="https://site.test/a\\b">源</a>'),
+  );
+});
+
+test('Refactor7: F3 report 2.1/2.2 counterexamples end-to-end over JSON and SSE', async () => {
+  // 复验要求：改址必须整批回退（ok=true, ai failed=ai_invalid_output，两条均无清洗字段，写脱敏日志）；
+  // 等价写法必须准确回填（ai ok，日志 null，两条逐字回填）。覆盖 2.1 四行 + 2.2 端口与 GFM 路径。
+  let responsePayload: string[] = [];
+  let useSse = false;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const payload = JSON.stringify(responsePayload);
+      if (useSse) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const mid = Math.max(1, Math.floor(payload.length / 2));
+        const c1 = JSON.stringify({
+          choices: [{ index: 0, delta: { role: 'assistant', content: payload.slice(0, mid) } }],
+        });
+        const c2 = JSON.stringify({
+          choices: [{ index: 0, delta: { content: payload.slice(mid) }, finish_reason: 'stop' }],
+        });
+        res.end(`data: ${c1}\n\ndata: ${c2}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [
+            { index: 0, message: { role: 'assistant', content: payload }, finish_reason: 'stop' },
+          ],
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const makeFetch =
+    (snippet: string): typeof fetch =>
+    async () =>
+      jsonResponse({
+        results: [
+          { url: 'https://example.com/a', title: 'Title A', highlights: [snippet] },
+          { url: 'https://example.com/c', title: 'Title C', highlights: ['Raw noisy snippet C'] },
+        ],
+      });
+
+  const scenarios: readonly {
+    original: string;
+    valid: readonly string[];
+    tampered: readonly string[];
+  }[] = [
+    {
+      original: '[源](</path >) 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](/path%20)', '<a href="/path%20">源</a>'],
+      tampered: ['[源](/path)'],
+    },
+    {
+      original: '[源](< /path>) 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](%20/path)'],
+      tampered: ['[源](/path)'],
+    },
+    {
+      original: '<a href="/doc&nbsp;">源</a> 附带较长背景说明文字用于确保输出更短',
+      valid: ['<a href="/doc%C2%A0">源</a>'],
+      tampered: ['<a href="/doc">源</a>'],
+    },
+    {
+      original: '[源](/文档　) 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](/文档%E3%80%80)'],
+      tampered: ['[源](/文档)'],
+    },
+    {
+      original: '[源](//site.test:443/x) 附带较长背景说明文字用于确保输出更短',
+      valid: ['[源](//site.test:443/x)'],
+      tampered: ['[源](//site.test/x)'],
+    },
+    {
+      original: 'https://site.test/wiki/标题（上） 附带较长背景说明文字用于确保输出更短',
+      valid: ['https://site.test/wiki/标题（上）'],
+      tampered: ['https://site.test/wiki/标题（下）'],
+    },
+  ];
+
+  try {
+    for (const streamFlag of ['false', 'true'] as const) {
+      useSse = streamFlag === 'true';
+      const aiCfg = allKeysConfig({
+        PLATYPUS_AI_FORMAT: 'openai',
+        PLATYPUS_AI_API_KEY: 'ai-key-r7-placeholder',
+        PLATYPUS_AI_MODEL: 'mock-cleaner',
+        PLATYPUS_AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+        PLATYPUS_AI_STREAMBLE: streamFlag,
+        PLATYPUS_AI_TIMEOUT: '10',
+      });
+      const req = makeRequest(['--provider', 'exa', '--search', 'f3-r7'], aiCfg, {
+        aiEnabled: true,
+      });
+
+      for (const sc of scenarios) {
+        const fetchImpl = makeFetch(sc.original);
+        for (const validOut of sc.valid) {
+          responsePayload = [validOut, 'Clean C'];
+          const resOk = await searchService.search(req, aiCfg, fetchImpl);
+          assert.equal(resOk.ok, true);
+          assert.equal(resOk.ai.status, 'ok');
+          assert.equal(resOk.ai.reason, null);
+          assert.equal(resOk.ai_error_log, null);
+          assert.equal(resOk.results[0]?.cleaned_snippet, validOut);
+          assert.equal(resOk.results[1]?.cleaned_snippet, 'Clean C');
+        }
+        for (const badOut of sc.tampered) {
+          responsePayload = [badOut, 'Clean C'];
+          const resBad = await searchService.search(req, aiCfg, fetchImpl);
+          assert.equal(resBad.ok, true);
+          assert.equal(resBad.ai.status, 'failed');
+          assert.equal(resBad.ai.reason, 'ai_invalid_output');
+          assert.equal(resBad.results[0]?.cleaned_snippet, undefined);
+          assert.equal(resBad.results[1]?.cleaned_snippet, undefined);
+          assert.ok(resBad.ai_error_log);
+          const line = await readFile(resBad.ai_error_log, 'utf8');
+          assert.equal(line.includes(badOut), false);
+          assert.equal(line.split('\n').filter(Boolean).length, 1);
+          await rm(resBad.ai_error_log, { force: true });
+        }
+      }
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

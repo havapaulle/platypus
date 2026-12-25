@@ -1,102 +1,193 @@
-import { CLI_COMMAND } from '../command.js';
-import { getQuery, parseOptions, requireKey } from './arguments.js';
-import { fetchStrictJson, safeRequestId } from './safe-http.js';
-import type { BuildRequest, SearchProvider } from './types.js';
+import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
+import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import {
+  type AuditTime,
+  type Json,
+  type JsonObject,
+  type OptionSpec,
+  type ProviderExtra,
+  ResponseError,
+  type WebProviderDescriptor,
+} from '../search/types.js';
+import { asText, assertObjectBody, buildHeaders, requireApiKey } from './helpers.js';
+import { safeRequestId } from './safe-http.js';
 
-const MODES = ['fast', 'turbo', 'basic', 'advanced'];
-
-function normalizePayload(options: Record<string, unknown>): Record<string, unknown> {
-  const { query, ...payload } = options;
-  if (query !== undefined && payload.search_queries === undefined) {
-    payload.search_queries = [query];
-  }
-  if (payload.mode === undefined) {
-    // 默认锁 fast 档（$1/千次），避免未传 mode 时上游默认走 advanced（$5/千次）产生高额扣费。
-    payload.mode = 'fast';
-  }
-  return payload;
-}
-
-function validateOptions(payload: Record<string, unknown>): void {
-  const queries = payload.search_queries;
-  if (
-    !Array.isArray(queries) ||
-    !queries.length ||
-    queries.some((item) => typeof item !== 'string' || !item.trim())
-  ) {
-    throw new Error('--query / --search_queries 必须包含至少一条非空查询');
-  }
-  if (
-    payload.mode !== undefined &&
-    (typeof payload.mode !== 'string' || !MODES.includes(payload.mode))
-  ) {
-    throw new Error(`--mode 必须为: ${MODES.join(', ')}`);
-  }
-  if (
-    payload.max_chars_total !== undefined &&
-    (typeof payload.max_chars_total !== 'number' ||
-      !Number.isInteger(payload.max_chars_total) ||
-      payload.max_chars_total < 1)
-  ) {
-    throw new Error('--max_chars_total 必须为正整数');
-  }
-}
-
-export const parallelRequest: BuildRequest = (options, getConfig, signal) => {
-  const apiKey = requireKey(getConfig, 'PLATYPUS_PARALLEL_API_KEY');
-  let headers: Headers;
-  try {
-    headers = new Headers({
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-    });
-  } catch {
-    throw new Error('PLATYPUS_PARALLEL_API_KEY 不是有效的鉴权值');
-  }
-  const payload = normalizePayload(options);
-  return [
-    'https://api.parallel.ai/v1/search',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal,
-    },
-  ];
-};
-
-export const parallel: SearchProvider = {
-  help: `${CLI_COMMAND} search parallel --query <文本> [--mode fast|turbo|basic|advanced] [--max_chars_total 3000] [--objective <目标>] [--advanced_settings '{"max_results":5,"source_policy":{"after_date":"2026-01-01"}}']\n调用 Parallel Search v1 API (POST /v1/search). 省略 --mode 时默认锁定 fast 档以控费; 绑卡超额按量扣费, 请注意用量. 错误不输出上游错误正文.`,
-  async run(args, getConfig, signal) {
-    const options = parseOptions(args, 'query', ['mode', 'objective']);
-    const query = getQuery(options);
-    const payload = normalizePayload(options);
-    validateOptions(payload);
-    const request = parallelRequest(payload, getConfig, signal);
-    const { rawResponse, value, requestId } = await fetchStrictJson('Parallel', request, signal);
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw new Error(
-        requestId
-          ? `Parallel 响应缺少有效搜索结果; request_id=${requestId}`
-          : 'Parallel 响应缺少有效搜索结果',
-      );
-    }
-    const root = value as Record<string, unknown>;
-    if (root.type === 'error' || root.error) {
-      const reqId = safeRequestId(root.request_id) ?? requestId;
-      throw new Error(
-        reqId
-          ? `Parallel 上游业务错误 (HTTP 200); request_id=${reqId}`
-          : 'Parallel 上游业务错误 (HTTP 200)',
-      );
-    }
-    if (!Array.isArray(root.results)) {
-      throw new Error(
-        requestId
-          ? `Parallel 响应缺少有效搜索结果; request_id=${requestId}`
-          : 'Parallel 响应缺少有效搜索结果',
-      );
-    }
-    return { query, rawResponse };
+const OPTIONS: readonly OptionSpec[] = [
+  {
+    flag: 'mode',
+    path: ['mode'],
+    kind: 'enum',
+    choices: ['fast', 'turbo', 'basic', 'advanced'],
+    scopes: ['single'],
+    help: '计费档位（默认 fast 控费，升级档位仅限单家）',
+    defaultHint: 'fast',
   },
-};
+  {
+    flag: 'objective',
+    path: ['objective'],
+    kind: 'text',
+    scopes: ['single', 'named'],
+    help: '检索目标描述',
+  },
+  {
+    flag: 'max_chars_total',
+    path: ['max_chars_total'],
+    kind: 'int',
+    min: 1,
+    scopes: ['single'],
+    help: '总摘要字符数上限',
+  },
+];
+
+const PROTECTED_PATHS = ['search_queries', 'advanced_settings'] as const;
+
+export type ParallelExtra = ProviderExtra<
+  'parallel',
+  {
+    readonly mode?: string;
+    readonly objective?: string;
+    readonly max_chars_total?: number;
+  }
+>;
+
+export interface ParallelParams extends JsonObject {
+  readonly search_queries: readonly string[];
+  readonly mode?: string;
+  readonly objective?: string;
+  readonly max_chars_total?: number;
+  readonly advanced_settings: JsonObject;
+}
+
+export const parallelDescriptor: WebProviderDescriptor<'parallel', ParallelExtra, ParallelParams> =
+  {
+    name: 'parallel',
+    kind: 'web',
+    listOrder: 7,
+    fusionOrder: 4,
+    requiredConfig: ['PLATYPUS_PARALLEL_API_KEY'],
+    options: OPTIONS,
+    protectedPaths: PROTECTED_PATHS,
+    summary: 'Parallel Search v1 (POST /v1/search)',
+    web: {
+      capabilities: {
+        coefficient: 1.5,
+        transport: 'POST',
+        count: 'mapped',
+        dates: 'lowerOnly',
+        include: 'many',
+        exclude: 'push',
+        pathPush: true,
+        responseKinds: ['results'],
+        requestId: 'safe',
+      },
+      decode(tokens, scope) {
+        return decodeScopedArgs<'parallel', ParallelExtra>(
+          'parallel',
+          OPTIONS,
+          PROTECTED_PATHS,
+          tokens,
+          scope,
+        );
+      },
+      plan(common, extra, coefficient) {
+        const hasUpper = Boolean(common.dates.upper);
+        const count = computeCandidateCount(common, hasUpper);
+
+        const sourcePolicy: Record<string, Json> = {};
+        if (common.domains.site) {
+          sourcePolicy.include_domains = [`${common.domains.site.host}${common.domains.site.path}`];
+        } else if (common.domains.include.length) {
+          sourcePolicy.include_domains = [...common.domains.include];
+        }
+        if (common.domains.exclude.length) {
+          sourcePolicy.exclude_domains = [...common.domains.exclude];
+        }
+        if (common.dates.lower) {
+          sourcePolicy.after_date = common.dates.lower;
+        }
+
+        const defaults: JsonObject = { mode: 'fast' };
+        const generated: Record<string, Json> = {
+          search_queries: [common.query],
+          advanced_settings: {
+            max_results: count,
+            ...(Object.keys(sourcePolicy).length ? { source_policy: sourcePolicy } : {}),
+          },
+        };
+
+        let time: AuditTime;
+        if (common.dates.lower && common.dates.upper) {
+          time = { after_date: common.dates.lower, before: 'local' };
+        } else if (common.dates.lower) {
+          time = { after_date: common.dates.lower };
+        } else if (common.dates.upper) {
+          time = 'local';
+        } else {
+          time = {};
+        }
+
+        const params = mergeProviderParams(
+          'parallel',
+          OPTIONS,
+          defaults,
+          generated,
+          extra,
+        ) as ParallelParams;
+        return {
+          ready: true,
+          plan: {
+            provider: 'parallel',
+            params,
+            count,
+            coefficient,
+            time,
+            dateCheck: hasUpper ? 'calendarDay' : 'none',
+            filters: common,
+            responseKind: 'results',
+          },
+        };
+      },
+      buildRequest(plan, ctx) {
+        const apiKey = requireApiKey(ctx.getConfig, 'PLATYPUS_PARALLEL_API_KEY');
+        const headers = buildHeaders(
+          { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+          'PLATYPUS_PARALLEL_API_KEY',
+        );
+        return [
+          'https://api.parallel.ai/v1/search',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(plan.params),
+            signal: ctx.signal,
+          },
+        ];
+      },
+      extractRows(raw) {
+        const root = assertObjectBody(raw.body, raw.safeRequestId);
+        if (root.type === 'error' || root.error) {
+          throw new ResponseError('upstream_error', undefined, {
+            requestId: safeRequestId(root.request_id) ?? raw.safeRequestId,
+          });
+        }
+        if (!Array.isArray(root.results)) {
+          throw new ResponseError('invalid_response', 'missing results array', {
+            requestId: safeRequestId(root.request_id) ?? raw.safeRequestId,
+          });
+        }
+        return root.results;
+      },
+      mapHit(row, maxChars) {
+        const rawSnippet = Array.isArray(row.excerpts)
+          ? row.excerpts.map(asText).filter(Boolean).join('\n\n')
+          : '';
+        const { snippet, truncated } = truncateSnippet(rawSnippet, maxChars);
+        return {
+          title: display(asText(row.title)) || null,
+          snippet,
+          truncated,
+          published_at: asText(row.publish_date) || null,
+        };
+      },
+    },
+  };

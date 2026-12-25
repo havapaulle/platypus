@@ -1,110 +1,179 @@
-import { CLI_COMMAND } from '../command.js';
-import { getQuery, parseOptions, requireKey } from './arguments.js';
-import { fetchStrictJson, safeRequestId } from './safe-http.js';
-import type { BuildRequest, SearchProvider } from './types.js';
+import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
+import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import type {
+  AuditTime,
+  Json,
+  JsonObject,
+  OptionSpec,
+  ProviderExtra,
+  WebProviderDescriptor,
+} from '../search/types.js';
+import { asText, buildHeaders, extractResultsArray, requireApiKey } from './helpers.js';
 
-const STRING_OPTIONS = ['depth', 'outputType', 'fromDate', 'toDate'];
-const DEPTHS = ['flash', 'fast', 'standard', 'deep'];
-const OUTPUT_TYPES = ['searchResults', 'sourcedAnswer', 'structured'];
+const OPTIONS: readonly OptionSpec[] = [
+  {
+    flag: 'depth',
+    path: ['depth'],
+    kind: 'enum',
+    choices: ['flash', 'fast', 'standard', 'deep'],
+    scopes: ['single'],
+    help: '检索深度（deep 费用较高，仅单家可用）',
+    defaultHint: 'standard',
+  },
+  {
+    flag: 'includeImages',
+    path: ['includeImages'],
+    kind: 'bool',
+    scopes: ['single'],
+    help: '是否包含图片结果',
+  },
+];
 
-function normalizePayload(options: Record<string, unknown>): Record<string, unknown> {
-  const { query, ...payload } = options;
-  if (query !== undefined && payload.q === undefined) {
-    payload.q = query;
+const PROTECTED_PATHS = [
+  'q',
+  'maxResults',
+  'outputType',
+  'includeDomains',
+  'excludeDomains',
+  'fromDate',
+  'toDate',
+] as const;
+
+export type LinkupExtra = ProviderExtra<
+  'linkup',
+  {
+    readonly depth?: string;
+    readonly includeImages?: boolean;
   }
-  if (payload.depth === undefined) {
-    payload.depth = 'standard';
-  }
-  if (payload.outputType === undefined) {
-    payload.outputType = 'searchResults';
-  }
-  return payload;
+>;
+
+export interface LinkupParams extends JsonObject {
+  readonly q: string;
+  readonly maxResults: number;
+  readonly outputType: string;
+  readonly depth?: string;
+  readonly includeImages?: boolean;
+  readonly includeDomains?: readonly string[];
+  readonly excludeDomains?: readonly string[];
+  readonly fromDate?: string;
+  readonly toDate?: string;
 }
 
-function validateOptions(payload: Record<string, unknown>): void {
-  if (typeof payload.q !== 'string' || !payload.q.trim()) {
-    throw new Error('--query 必须为非空字符串');
-  }
-  if (typeof payload.depth !== 'string' || !DEPTHS.includes(payload.depth)) {
-    throw new Error(`--depth 必须为: ${DEPTHS.join(', ')}`);
-  }
-  if (typeof payload.outputType !== 'string' || !OUTPUT_TYPES.includes(payload.outputType)) {
-    throw new Error(`--outputType 必须为: ${OUTPUT_TYPES.join(', ')}`);
-  }
-  const maxResults = payload.maxResults;
-  if (
-    maxResults !== undefined &&
-    (typeof maxResults !== 'number' ||
-      !Number.isInteger(maxResults) ||
-      maxResults < 1 ||
-      maxResults > 20)
-  ) {
-    throw new Error('--maxResults 必须为 1-20 的整数');
-  }
-  if (
-    typeof payload.fromDate === 'string' &&
-    typeof payload.toDate === 'string' &&
-    payload.fromDate >= payload.toDate
-  ) {
-    throw new Error('Linkup 的 --fromDate 必须严格早于 --toDate');
-  }
-}
-
-export const linkupRequest: BuildRequest = (options, getConfig, signal) => {
-  const apiKey = requireKey(getConfig, 'PLATYPUS_LINKUP_API_KEY');
-  let headers: Headers;
-  try {
-    headers = new Headers({
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    });
-  } catch {
-    throw new Error('PLATYPUS_LINKUP_API_KEY 不是有效的 Bearer 鉴权值');
-  }
-  const payload = normalizePayload(options);
-  return [
-    'https://api.linkup.so/v1/search',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal,
+export const linkupDescriptor: WebProviderDescriptor<'linkup', LinkupExtra, LinkupParams> = {
+  name: 'linkup',
+  kind: 'web',
+  listOrder: 6,
+  fusionOrder: 10,
+  requiredConfig: ['PLATYPUS_LINKUP_API_KEY'],
+  options: OPTIONS,
+  protectedPaths: PROTECTED_PATHS,
+  summary: 'Linkup Search API (POST /v1/search)',
+  web: {
+    capabilities: {
+      coefficient: 0.5,
+      transport: 'POST',
+      count: 'mapped',
+      dates: 'strictPair',
+      include: 'many',
+      exclude: 'push',
+      pathPush: false,
+      responseKinds: ['searchResults'],
+      requestId: 'safe',
     },
-  ];
-};
+    decode(tokens, scope) {
+      return decodeScopedArgs<'linkup', LinkupExtra>(
+        'linkup',
+        OPTIONS,
+        PROTECTED_PATHS,
+        tokens,
+        scope,
+      );
+    },
+    plan(common, extra, coefficient) {
+      const { lower, upper } = common.dates;
+      if ((lower && lower <= '1970-01-01') || (upper && upper <= '1970-01-01')) {
+        return {
+          ready: false,
+          issue: {
+            kind: 'unsupportedRange',
+            skipReason: 'linkup_date_range',
+            reason: 'Linkup 日期必须晚于 1970-01-01',
+          },
+        };
+      }
+      const sameDay = Boolean(lower && upper && lower === upper);
+      const time: Record<string, string> = {};
+      if (sameDay && upper) {
+        // Linkup 要求 fromDate 严格早于 toDate，同日窗口只下推 toDate 并本地精筛。
+        time.toDate = upper;
+      } else {
+        if (lower) time.fromDate = lower;
+        if (upper) time.toDate = upper;
+      }
 
-export const linkup: SearchProvider = {
-  help: `${CLI_COMMAND} search linkup --query <文本> [--depth standard|fast|flash|deep] [--outputType searchResults|sourcedAnswer|structured] [--maxResults 5] [--includeDomains '["example.com"]'] [--excludeDomains '["spam.com"]'] [--fromDate 2026-01-01] [--toDate 2026-01-31]\n调用 Linkup Search API (POST https://api.linkup.so/v1/search). 备选渠道, 默认 depth=standard、outputType=searchResults. 错误不输出上游错误正文.`,
-  async run(args, getConfig, signal) {
-    const options = parseOptions(args, 'query', STRING_OPTIONS);
-    const query = getQuery(options);
-    const payload = normalizePayload(options);
-    validateOptions(payload);
-    const request = linkupRequest(payload, getConfig, signal);
-    const { rawResponse, value, requestId } = await fetchStrictJson('Linkup', request, signal);
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw new Error(
-        requestId
-          ? `Linkup 响应缺少有效搜索结果; request_id=${requestId}`
-          : 'Linkup 响应缺少有效搜索结果',
+      const count = computeCandidateCount(common, sameDay);
+      const domains = common.domains.site ? [common.domains.site.host] : common.domains.include;
+      const defaults: JsonObject = {
+        depth: 'standard',
+        outputType: 'searchResults',
+      };
+      const generated: Record<string, Json> = {
+        ...time,
+        q: common.query,
+        maxResults: count,
+      };
+      if (domains.length) generated.includeDomains = [...domains];
+      if (common.domains.exclude.length) generated.excludeDomains = [...common.domains.exclude];
+
+      const params = mergeProviderParams(
+        'linkup',
+        OPTIONS,
+        defaults,
+        generated,
+        extra,
+      ) as LinkupParams;
+      const auditTime: AuditTime = sameDay && upper ? { toDate: upper, single_day: 'local' } : time;
+      return {
+        ready: true,
+        plan: {
+          provider: 'linkup',
+          params,
+          count,
+          coefficient,
+          time: auditTime,
+          dateCheck: sameDay ? 'exactDay' : 'none',
+          filters: common,
+          responseKind: 'searchResults',
+        },
+      };
+    },
+    buildRequest(plan, ctx) {
+      const apiKey = requireApiKey(ctx.getConfig, 'PLATYPUS_LINKUP_API_KEY');
+      const headers = buildHeaders(
+        { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        'PLATYPUS_LINKUP_API_KEY',
       );
-    }
-    const root = value as Record<string, unknown>;
-    if (root.error) {
-      const reqId = safeRequestId(root.request_id) ?? requestId;
-      throw new Error(
-        reqId
-          ? `Linkup 上游业务错误 (HTTP 200); request_id=${reqId}`
-          : 'Linkup 上游业务错误 (HTTP 200)',
-      );
-    }
-    if (payload.outputType === 'searchResults' && !Array.isArray(root.results)) {
-      throw new Error(
-        requestId
-          ? `Linkup 响应缺少有效搜索结果; request_id=${requestId}`
-          : 'Linkup 响应缺少有效搜索结果',
-      );
-    }
-    return { query, rawResponse };
+      return [
+        'https://api.linkup.so/v1/search',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(plan.params),
+          signal: ctx.signal,
+        },
+      ];
+    },
+    extractRows(raw) {
+      return extractResultsArray(raw.body, raw.safeRequestId);
+    },
+    mapHit(row, maxChars) {
+      const { snippet, truncated } = truncateSnippet(asText(row.content), maxChars);
+      return {
+        title: display(asText(row.name)) || null,
+        snippet,
+        truncated,
+        published_at: asText(row.publishedAt) || null,
+      };
+    },
   },
 };

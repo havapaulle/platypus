@@ -1,32 +1,243 @@
-import { CLI_COMMAND } from '../command.js';
-import { getQuery, parseOptions, requireKey } from './arguments.js';
-import { requestJson } from './request.js';
-import type { BuildRequest, SearchProvider } from './types.js';
+import { computeCandidateCount, display, truncateSnippet } from '../search/filter.js';
+import { decodeScopedArgs, mergeProviderParams } from '../search/schema.js';
+import {
+  type Json,
+  type JsonObject,
+  type OptionSpec,
+  type ProviderExtra,
+  ResponseError,
+  type WebProviderDescriptor,
+} from '../search/types.js';
+import {
+  asRecord,
+  asText,
+  assertObjectBody,
+  buildHeaders,
+  endpointUrl,
+  requireApiKey,
+} from './helpers.js';
+import { safeRequestId } from './safe-http.js';
 
-export const braveRequest: BuildRequest = (options, getConfig, signal) => {
-  const baseUrl = getConfig('PLATYPUS_BRAVE_BASE_URL') ?? 'https://api.search.brave.com';
-  const url = new URL(`${baseUrl.replace(/\/+$/u, '')}/res/v1/web/search`);
-  for (const [name, value] of Object.entries(options)) {
-    url.searchParams.set(name, typeof value === 'string' ? value : JSON.stringify(value));
+const OPTIONS: readonly OptionSpec[] = [
+  {
+    flag: 'country',
+    path: ['country'],
+    kind: 'text',
+    pattern: /^[A-Za-z]{2}$/u,
+    patternHint: '必须为 2 位国家代码',
+    scopes: ['single', 'named'],
+    help: '国家/地区代码（如 US, CN）',
+  },
+  {
+    flag: 'search_lang',
+    path: ['search_lang'],
+    kind: 'text',
+    scopes: ['single', 'named'],
+    help: '搜索语言代码（如 en, zh-hans）',
+  },
+  {
+    flag: 'ui_lang',
+    path: ['ui_lang'],
+    kind: 'text',
+    scopes: ['single', 'named'],
+    help: '界面语言代码',
+  },
+  {
+    flag: 'safesearch',
+    path: ['safesearch'],
+    kind: 'enum',
+    choices: ['off', 'moderate', 'strict'],
+    scopes: ['single', 'named'],
+    help: '安全搜索过滤',
+  },
+  {
+    flag: 'result_filter',
+    path: ['result_filter'],
+    kind: 'enum',
+    choices: ['web', 'news'],
+    scopes: ['single'],
+    help: '结果区块类型（单家可切换 news）',
+    defaultHint: 'web',
+  },
+  {
+    flag: 'offset',
+    path: ['offset'],
+    kind: 'int',
+    min: 0,
+    max: 9,
+    scopes: ['single'],
+    help: '分页偏移量 (0-9)',
+  },
+];
+
+const PROTECTED_PATHS = ['q', 'count', 'freshness'] as const;
+
+function braveSiteQuery(query: string, domains: readonly string[]): string {
+  if (!domains.length) return query;
+  const clause =
+    domains.length === 1
+      ? `site:${domains[0]}`
+      : `(${domains.map((d) => `site:${d}`).join(' OR ')})`;
+  const combined = `${query} ${clause}`;
+  return combined.length <= 400 ? combined : query;
+}
+
+export type BraveExtra = ProviderExtra<
+  'brave',
+  {
+    readonly country?: string;
+    readonly search_lang?: string;
+    readonly ui_lang?: string;
+    readonly safesearch?: string;
+    readonly result_filter?: string;
+    readonly offset?: number;
   }
-  return [
-    url.toString(),
-    {
-      headers: {
-        Accept: 'application/json',
-        'X-Subscription-Token': requireKey(getConfig, 'PLATYPUS_BRAVE_API_KEY'),
-      },
-      signal,
-    },
-  ];
-};
+>;
 
-export const brave: SearchProvider = {
-  help: `${CLI_COMMAND} search brave --query <文本> [--count 5] [--country US] [--search_lang en]\n其余选项使用 Brave Web Search 的 URL 参数名。`,
-  async run(args, getConfig, signal) {
-    const options = parseOptions(args, 'q');
-    const query = getQuery(options, 'q');
-    const rawResponse = await requestJson(...braveRequest(options, getConfig, signal));
-    return { query, rawResponse };
+export interface BraveParams extends JsonObject {
+  readonly q: string;
+  readonly count: number;
+  readonly freshness?: string;
+  readonly country?: string;
+  readonly search_lang?: string;
+  readonly ui_lang?: string;
+  readonly safesearch?: string;
+  readonly result_filter?: string;
+  readonly offset?: number;
+}
+
+export const braveDescriptor: WebProviderDescriptor<'brave', BraveExtra, BraveParams> = {
+  name: 'brave',
+  kind: 'web',
+  listOrder: 1,
+  fusionOrder: 5,
+  requiredConfig: ['PLATYPUS_BRAVE_API_KEY'],
+  options: OPTIONS,
+  protectedPaths: PROTECTED_PATHS,
+  summary: 'Brave Web Search (GET /res/v1/web/search)',
+  web: {
+    capabilities: {
+      coefficient: 1.0,
+      transport: 'GET',
+      count: 'mapped',
+      dates: 'sentinel',
+      include: 'siteQuery',
+      exclude: 'local',
+      pathPush: false,
+      responseKinds: ['web', 'news'],
+      requestId: 'safe',
+    },
+    decode(tokens, scope) {
+      return decodeScopedArgs<'brave', BraveExtra>(
+        'brave',
+        OPTIONS,
+        PROTECTED_PATHS,
+        tokens,
+        scope,
+      );
+    },
+    plan(common, extra, coefficient) {
+      const time: Record<string, string> = {};
+      if (common.dates.lower || common.dates.upper) {
+        const from = common.dates.lower ?? '1970-01-01';
+        const to = common.dates.upper ?? common.dates.today;
+        if (from > to) {
+          return {
+            ready: false,
+            issue: {
+              kind: 'unsupportedRange',
+              skipReason: 'brave_date_range',
+              reason: 'Brave 单边日期超过哨兵范围（1970-01-01 / 今天 UTC）',
+            },
+          };
+        }
+        time.freshness = `${from}to${to}`;
+      }
+
+      const count = computeCandidateCount(common, false);
+      const domains = common.domains.site ? [common.domains.site.host] : common.domains.include;
+      const defaults: JsonObject = { result_filter: 'web' };
+      const generated: Record<string, Json> = {
+        ...time,
+        q: braveSiteQuery(common.query, domains),
+        count,
+      };
+
+      const params = mergeProviderParams(
+        'brave',
+        OPTIONS,
+        defaults,
+        generated,
+        extra,
+      ) as BraveParams;
+      const responseKind = params.result_filter === 'news' ? 'news' : 'web';
+      return {
+        ready: true,
+        plan: {
+          provider: 'brave',
+          params,
+          count,
+          coefficient,
+          time,
+          dateCheck: 'none',
+          filters: common,
+          responseKind,
+        },
+      };
+    },
+    buildRequest(plan, ctx) {
+      const apiKey = requireApiKey(ctx.getConfig, 'PLATYPUS_BRAVE_API_KEY');
+      const headers = buildHeaders(
+        { Accept: 'application/json', 'X-Subscription-Token': apiKey },
+        'PLATYPUS_BRAVE_API_KEY',
+      );
+      const url = new URL(
+        endpointUrl(
+          ctx.getConfig('PLATYPUS_BRAVE_BASE_URL'),
+          'https://api.search.brave.com',
+          '/res/v1/web/search',
+        ),
+      );
+      for (const [name, value] of Object.entries(plan.params)) {
+        url.searchParams.set(name, typeof value === 'string' ? value : JSON.stringify(value));
+      }
+      return [
+        url.toString(),
+        {
+          method: 'GET',
+          headers,
+          signal: ctx.signal,
+        },
+      ];
+    },
+    extractRows(raw, plan) {
+      const root = assertObjectBody(raw.body, raw.safeRequestId);
+      if (root.error) {
+        throw new ResponseError('upstream_error', undefined, {
+          requestId: safeRequestId(root.request_id) ?? raw.safeRequestId,
+        });
+      }
+      const block = plan.responseKind === 'news' ? 'news' : 'web';
+      const list = asRecord(root[block]).results;
+      if (root[block] === undefined && asRecord(root.query).more_results_available === false) {
+        return [];
+      }
+      if (!Array.isArray(list)) {
+        throw new ResponseError('invalid_response', 'missing results array', {
+          requestId: safeRequestId(root.request_id) ?? raw.safeRequestId,
+        });
+      }
+      return list;
+    },
+    mapHit(row, maxChars) {
+      const cleanDesc = display(asText(row.description).replace(/<\/?[a-z][^<>]*>/giu, ''));
+      const { snippet, truncated } = truncateSnippet(cleanDesc, maxChars);
+      return {
+        title: display(asText(row.title)) || null,
+        snippet,
+        truncated,
+        published_at: asText(row.page_age) || null,
+      };
+    },
   },
 };
